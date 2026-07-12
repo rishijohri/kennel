@@ -27,10 +27,14 @@
 # there directly. Merge feature PRs first, then release from main.
 #
 # Required environment:
-#   GH_TOKEN                      GitHub token w/ repo scope (electron-builder + gh)
 #   APPLE_ID                      Apple ID for notarization
 #   APPLE_APP_SPECIFIC_PASSWORD  appleid.apple.com -> App-Specific Passwords
 #   APPLE_TEAM_ID                Apple Team ID
+#
+# GitHub auth is AUTOMATIC: the script uses the gh CLI's stored device login
+# (`gh auth login`, keyring). Set GH_TOKEN only to override — it is validated
+# against the API first and ignored (with a warning) if invalid, because a stale
+# pasted token failing halfway through a release is worse than never starting.
 #
 # Optional environment:
 #   KENNEL_WEBSITE_DIR     Path to the website repo (default: ../kennel-website)
@@ -53,10 +57,27 @@ die() { printf '\033[1;31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 # ── Preconditions ──────────────────────────────────────────────────────────
 command -v gh   >/dev/null || die "gh CLI not found (brew install gh)."
 command -v node >/dev/null || die "node not found."
-: "${GH_TOKEN:?Set GH_TOKEN (GitHub token with repo scope)}"
 : "${APPLE_ID:?Set APPLE_ID}"
 : "${APPLE_APP_SPECIFIC_PASSWORD:?Set APPLE_APP_SPECIFIC_PASSWORD}"
 : "${APPLE_TEAM_ID:?Set APPLE_TEAM_ID}"
+
+# GitHub auth: prefer the gh CLI's stored device login over manual tokens.
+# Whatever token we end up with is VALIDATED before any state changes — the
+# failure mode this prevents is real: a dead GH_TOKEN dies AFTER the version
+# bump + tag push, stranding an orphan tag with no release.
+gh_token_ok() { GH_TOKEN="$1" gh api user >/dev/null 2>&1; }
+if [[ -n "${GH_TOKEN:-}" ]] && ! gh_token_ok "$GH_TOKEN"; then
+  say "GH_TOKEN from the environment is INVALID — falling back to the gh CLI device login"
+  GH_TOKEN=""
+fi
+if [[ -z "${GH_TOKEN:-}" ]]; then
+  # env -u: gh prefers a GH_TOKEN env var over its keyring, so make sure we
+  # read the stored device login, not the empty/broken variable.
+  GH_TOKEN="$(env -u GH_TOKEN gh auth token 2>/dev/null || true)"
+  [[ -n "$GH_TOKEN" ]] || die "Not logged in to GitHub. Run 'gh auth login' once (or set a valid GH_TOKEN)."
+  gh_token_ok "$GH_TOKEN" || die "The gh CLI's stored login is invalid or expired. Re-run 'gh auth login'."
+fi
+export GH_TOKEN  # read by both electron-builder (publish) and gh (release edit/upload)
 
 # The release must start from a clean tree so the published artifacts correspond
 # to a known commit. (The version bump below is the only change we introduce.)
