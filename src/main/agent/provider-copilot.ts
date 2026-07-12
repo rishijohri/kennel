@@ -13,9 +13,9 @@
 //    exposed to Copilot as custom SDK tools, and native coding tools are disabled,
 //    so Copilot orchestrates the canvas instead of editing code directly.
 
-import type { AgentRunOptions, AgentRunResult, AgentStreamEvent } from './provider-types'
+import type { AgentRunOptions, AgentRunResult, AgentStreamEvent, RunUsage } from './provider-types'
 import type { ToolDef } from './tools'
-import { assertCopilotReady, resolveCopilotToken } from '../services/copilot-cli'
+import { assertCopilotReady, copilotRuntimeEnv, resolveCopilotToken } from '../services/copilot-cli'
 
 /** If the session emits no event at all within this window of the first send,
  *  the runtime is almost certainly blocked authenticating — typically a macOS
@@ -45,6 +45,24 @@ function deriveExcluded(opts: AgentRunOptions): string[] {
 }
 
 const clip = (s: unknown, n = 300): string => String(s ?? '').slice(0, n)
+
+/** Resolve `p`, or reject after `ms`. Lets a best-effort preflight (auth/model
+ *  check) never introduce a new hang if the runtime is slow or older. */
+function raceTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('timeout')), ms)
+    p.then(
+      (v) => {
+        clearTimeout(t)
+        resolve(v)
+      },
+      (e) => {
+        clearTimeout(t)
+        reject(e)
+      }
+    )
+  })
+}
 
 export async function runCopilotAgent(opts: AgentRunOptions): Promise<AgentRunResult> {
   await assertCopilotReady()
@@ -109,18 +127,22 @@ export async function runCopilotAgent(opts: AgentRunOptions): Promise<AgentRunRe
     return approveAll(req, inv)
   }
 
-  // Prefer an env / gh token (passed as gitHubToken) so the runtime never reads
-  // the Keychain — which prompts and blocks the run in unsigned/dev builds. Fall
-  // back to the stored login (Keychain) only when no token is available.
-  const token = await resolveCopilotToken()
+  // Auth: an EXPLICIT Copilot token (COPILOT_GITHUB_TOKEN) wins; otherwise use the
+  // stored `copilot login` via useLoggedInUser. We never pass a gh-CLI token —
+  // doing so both supplies a non-Copilot credential AND disables auto-login,
+  // shadowing the real login (this was the entitled-account failure). The runtime
+  // env forces Node mode in packaged builds and strips ambient GH_TOKEN.
+  const token = resolveCopilotToken()
   const client = new CopilotClient({
     workingDirectory: opts.cwd,
     ...(token ? { gitHubToken: token } : { useLoggedInUser: true }),
+    env: copilotRuntimeEnv(),
     logLevel: 'error'
   })
 
   let finalText = ''
   let streamed = '' // fallback when the final assistant turn carries no prose
+  const usage: RunUsage = { inputTokens: 0, outputTokens: 0 }
   let sawError: string | null = null
   let settled = false
   let onAbort: (() => void) | null = null
@@ -128,8 +150,32 @@ export async function runCopilotAgent(opts: AgentRunOptions): Promise<AgentRunRe
 
   try {
     await client.start()
+
+    // Fail fast with a precise reason instead of stalling to the 90s watchdog when
+    // auth/entitlement is the real problem. Best-effort + time-boxed so a slow or
+    // older runtime never introduces a new hang; only a definitive negative throws.
+    const auth = await raceTimeout(client.getAuthStatus(), 12_000).catch(() => null)
+    if (auth && auth.isAuthenticated === false) {
+      throw new Error(
+        `GitHub Copilot is not authenticated for this run${auth.statusMessage ? ` — ${auth.statusMessage}` : ''}. Sign in under Settings → Providers → your Copilot provider, or set COPILOT_GITHUB_TOKEN to a Copilot-enabled token.`
+      )
+    }
+
+    // A persona may carry a stale/guessed model id; the runtime rejects unknown
+    // models at first send. Validate against the live list and fall back to 'auto'
+    // (always valid) so a bad pin never fails an otherwise-good run.
+    let model = opts.model || 'auto'
+    if (model !== 'auto') {
+      const models = await raceTimeout(client.listModels(), 12_000).catch(() => null)
+      const ids = (models ?? []).map((m: any) => m?.id).filter(Boolean)
+      if (ids.length && !ids.includes(model)) {
+        emit({ type: 'status', text: `Model "${model}" isn't available on this Copilot account — using auto.` })
+        model = 'auto'
+      }
+    }
+
     const session = await client.createSession({
-      model: opts.model || 'auto',
+      model,
       systemMessage: { mode: 'append', content: opts.systemPrompt },
       skipCustomInstructions: true,
       onPermissionRequest,
@@ -162,6 +208,15 @@ export async function runCopilotAgent(opts: AgentRunOptions): Promise<AgentRunRe
         if (t) emit({ type: 'thinking', text: String(t) })
       })
     )
+    // Real per-call token usage the SDK reports (@experimental but genuinely
+    // populated by the runtime) — summed across every model API call in the run.
+    unsubs.push(
+      session.on('assistant.usage', (e: any) => {
+        const d = e?.data
+        usage.inputTokens += d?.inputTokens ?? 0
+        usage.outputTokens += d?.outputTokens ?? 0
+      })
+    )
     // Tool visibility (coding mode): bridge off the execution events, which carry
     // a stable toolCallId and fire for every terminal outcome. (Orchestration's
     // custom-tool handlers emit their own events, so don't double-count here.)
@@ -185,7 +240,14 @@ export async function runCopilotAgent(opts: AgentRunOptions): Promise<AgentRunRe
     }
     unsubs.push(
       session.on('session.error', (e: any) => {
-        sawError = e?.data?.message ?? e?.data?.error ?? 'Copilot session error.'
+        // session.error carries {message, errorType, statusCode, errorCode, …};
+        // surface the type/status so auth vs model vs quota is distinguishable
+        // rather than a catch-all string.
+        const d = e?.data
+        const detail = d?.errorType
+          ? ` (${d.errorType}${d.statusCode ? ` ${d.statusCode}` : ''})`
+          : ''
+        sawError = `${d?.message ?? d?.error ?? 'Copilot session error.'}${detail}`
       })
     )
 
@@ -214,7 +276,7 @@ export async function runCopilotAgent(opts: AgentRunOptions): Promise<AgentRunRe
         void session.abort().catch(() => {})
         finish(
           new Error(
-            'Copilot did not start within 90s — the runtime is likely blocked authenticating. If a macOS Keychain prompt appeared, click “Always Allow”; otherwise sign in with the GitHub CLI (`gh auth login`) or set GH_TOKEN so Kennel can authenticate without the Keychain.'
+            'Copilot did not start within 90s. In the packaged app this usually means a macOS Keychain prompt is waiting — click “Always Allow”. In development, sign in via Settings → Providers → your Copilot provider, or set COPILOT_GITHUB_TOKEN to a Copilot-enabled token to skip the Keychain.'
           )
         )
       }, STARTUP_MS)
@@ -230,7 +292,7 @@ export async function runCopilotAgent(opts: AgentRunOptions): Promise<AgentRunRe
     if (sawError) throw new Error(sawError)
 
     await session.disconnect().catch(() => {})
-    return { finalText: (finalText || streamed).trim() }
+    return { finalText: (finalText || streamed).trim(), usage }
   } catch (err: any) {
     if (opts.signal.aborted) throw new Error('Run cancelled.')
     throw new Error(sawError ?? err?.message ?? String(err))

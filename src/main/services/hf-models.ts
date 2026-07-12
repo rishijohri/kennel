@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, renameSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 import { app } from 'electron'
 import type { HfModel, HfModelFile } from '@shared/types'
 import { sendDownloadProgress } from './broadcast'
@@ -14,6 +14,33 @@ function modelsDir(): string {
   const d = join(app.getPath('userData'), 'models')
   if (!existsSync(d)) mkdirSync(d, { recursive: true })
   return d
+}
+
+/** Absolute path of the managed models directory, for the renderer to decide
+ *  which model files it owns (and may delete from disk). */
+export function localModelsDir(): string {
+  return modelsDir()
+}
+
+/** Is `modelPath` inside Kennel's managed models directory? Only those files —
+ *  ones Kennel downloaded — may be deleted from disk; browsed-in user files are
+ *  outside it and are never removed. */
+export function isManagedModel(modelPath: string): boolean {
+  if (!modelPath) return false
+  const dir = resolve(modelsDir())
+  const p = resolve(modelPath)
+  return p === dir || p.startsWith(dir + sep)
+}
+
+/** Delete a downloaded GGUF from the managed models dir. Returns true if a file
+ *  was removed; refuses (returns false) for paths outside the managed dir so we
+ *  never touch a user's own browsed-in model file. */
+export function deleteLocalModelFile(modelPath: string): boolean {
+  if (!isManagedModel(modelPath)) return false
+  const p = resolve(modelPath)
+  if (!existsSync(p)) return false
+  rmSync(p, { force: true })
+  return true
 }
 
 interface HfApiModel {

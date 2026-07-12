@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { clsx } from 'clsx'
 import {
   GitBranchPlus,
@@ -12,15 +12,17 @@ import {
   AlertTriangle,
   RotateCcw,
   Layers,
-  ChevronsDownUp
+  ChevronsDownUp,
+  Brain
 } from 'lucide-react'
+import type { NodeKnowledge } from '@shared/types'
 import { useKennel } from '../../store/useKennel'
 import { Button, Spinner } from '../ui'
 import { LogView } from './LogView'
 import { FileBrowser } from './FileBrowser'
 import { ChangesView } from './ChangesView'
 
-type Tab = 'overview' | 'log' | 'files' | 'changes'
+type Tab = 'overview' | 'log' | 'files' | 'changes' | 'knowledge'
 
 export function NodeInspector() {
   const selectedNodeId = useKennel((s) => s.selectedNodeId)
@@ -69,7 +71,10 @@ export function NodeInspector() {
     { id: 'overview', label: 'Overview', icon: <Info size={14} /> },
     { id: 'log', label: 'Activity', icon: <Activity size={14} /> },
     { id: 'files', label: 'Files', icon: <FileText size={14} /> },
-    { id: 'changes', label: 'Changes', icon: <GitCompare size={14} /> }
+    { id: 'changes', label: 'Changes', icon: <GitCompare size={14} /> },
+    ...(node.kind === 'root' || node.kind === 'park'
+      ? []
+      : [{ id: 'knowledge' as Tab, label: 'Knowledge', icon: <Brain size={14} /> }])
   ]
 
   return (
@@ -193,6 +198,7 @@ export function NodeInspector() {
         {tab === 'log' && <LogView nodeId={node.id} isRunning={isRunning} />}
         {tab === 'files' && <FileBrowser nodeId={node.id} />}
         {tab === 'changes' && <ChangesView nodeId={node.id} isRoot={node.kind === 'root'} />}
+        {tab === 'knowledge' && <KnowledgePanel nodeId={node.id} ingested={Boolean(node.knowledgeIngested)} />}
       </div>
     </aside>
   )
@@ -241,6 +247,125 @@ function Overview() {
             <p className="selectable whitespace-pre-wrap text-[13px] leading-relaxed text-iris-soft">
               {node.instructions}
             </p>
+          </div>
+        </Block>
+      )}
+
+      {node.taskSpec && (node.taskSpec.workdir || node.taskSpec.focusPaths?.length || node.taskSpec.outOfScope?.length) && (
+        <Block label="Task scope">
+          <div className="space-y-1.5 text-[12.5px]">
+            {node.taskSpec.workdir && node.taskSpec.workdir !== '.' && (
+              <div className="flex gap-2">
+                <span className="shrink-0 text-ink-faint">working area</span>
+                <span className="selectable font-mono text-ink-soft">{node.taskSpec.workdir}/</span>
+              </div>
+            )}
+            {node.taskSpec.focusPaths?.length ? (
+              <div className="flex gap-2">
+                <span className="shrink-0 text-ink-faint">editable</span>
+                <span className="selectable font-mono text-mint">{node.taskSpec.focusPaths.join(', ')}</span>
+              </div>
+            ) : null}
+            {node.taskSpec.outOfScope?.length ? (
+              <div className="flex gap-2">
+                <span className="shrink-0 text-ink-faint">off-limits</span>
+                <span className="selectable font-mono text-rose-soft">{node.taskSpec.outOfScope.join(', ')}</span>
+              </div>
+            ) : null}
+          </div>
+        </Block>
+      )}
+
+      {node.verification && (
+        <Block label="Verification">
+          <div className="space-y-1.5 text-[12.5px]">
+            <Row label="Result">
+              <span
+                className={
+                  'rounded-full px-2 py-0.5 text-xs font-medium ' +
+                  (node.verification.status === 'passed'
+                    ? 'bg-mint/12 text-mint'
+                    : node.verification.status === 'failed'
+                      ? 'bg-rose/15 text-rose'
+                      : 'bg-amber/12 text-amber-soft')
+                }
+              >
+                {node.verification.status === 'passed'
+                  ? 'checks passed'
+                  : node.verification.status === 'failed'
+                    ? 'checks failed'
+                    : 'unchecked'}
+              </span>
+            </Row>
+            {node.verification.checks.map((c, i) => (
+              <div key={i} className="selectable rounded-md border border-line/40 px-2 py-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-[12px] text-ink-soft">{c.command}</span>
+                  <span className={c.passed ? 'text-mint' : 'text-rose'}>
+                    {c.passed ? '✓' : `✗ exit ${c.exitCode}`}
+                  </span>
+                </div>
+                {!c.passed && c.output ? (
+                  <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap text-[11px] text-ink-faint">
+                    {c.output}
+                  </pre>
+                ) : null}
+              </div>
+            ))}
+            {node.verification.status === 'unchecked' && (
+              <p className="text-[12px] text-ink-faint">
+                This node changed code but no acceptance check ran — its correctness is unconfirmed.
+              </p>
+            )}
+          </div>
+        </Block>
+      )}
+
+      {node.commandsRun?.length ? (
+        <Block label="Commands run by the agent">
+          <div className="selectable font-mono text-[11.5px] text-ink-soft space-y-0.5">
+            {node.commandsRun.map((c, i) => (
+              <div key={i} className="truncate">$ {c}</div>
+            ))}
+          </div>
+        </Block>
+      ) : null}
+
+      {node.digest && (
+        <Block label="Digest">
+          <div className="space-y-1.5 text-[12.5px]">
+            <Row label="Outcome">
+              <span
+                className={
+                  'rounded-full px-2 py-0.5 text-xs font-medium ' +
+                  (node.digest.outcome === 'done'
+                    ? 'bg-mint/12 text-mint'
+                    : node.digest.outcome === 'blocked'
+                      ? 'bg-rose/15 text-rose'
+                      : 'bg-amber/12 text-amber-soft')
+                }
+              >
+                {node.digest.outcome}
+              </span>
+            </Row>
+            {node.digest.blockedOn && (
+              <p className="selectable text-[12.5px] text-rose-soft">blocked on: {node.digest.blockedOn}</p>
+            )}
+            {node.digest.filesTouched?.length ? (
+              <div>
+                <div className="mb-0.5 text-[11px] uppercase tracking-wide text-ink-faint">files touched</div>
+                <div className="selectable font-mono text-[12px] text-ink-soft">
+                  {node.digest.filesTouched.join(', ')}
+                </div>
+              </div>
+            ) : null}
+            {node.digest.keyFindings?.length ? (
+              <ul className="list-disc space-y-0.5 pl-4 text-ink-soft">
+                {node.digest.keyFindings.map((f, i) => (
+                  <li key={i} className="selectable">{f}</li>
+                ))}
+              </ul>
+            ) : null}
           </div>
         </Block>
       )}
@@ -305,6 +430,26 @@ function Overview() {
         </Row>
       )}
 
+      {node.origin && node.origin !== 'user' && (
+        <Row label="Spawned by">
+          <span className="text-[13px] capitalize text-ink-soft">
+            {node.origin}
+            {node.originChatId ? ' · from a conversation' : ''}
+          </span>
+        </Row>
+      )}
+
+      {node.usage && (
+        <Row label="Tokens">
+          <span className="flex items-center gap-2.5 text-[13px]">
+            <span className="text-ink">{fmtTokens(node.usage.inputTokens + node.usage.outputTokens)}</span>
+            <span className="text-ink-faint">
+              ({fmtTokens(node.usage.inputTokens)} in · {fmtTokens(node.usage.outputTokens)} out)
+            </span>
+          </span>
+        </Row>
+      )}
+
       <Row label="Created">
         <span className="text-ink-soft">{new Date(node.createdAt).toLocaleString()}</span>
       </Row>
@@ -313,6 +458,12 @@ function Overview() {
       </Row>
     </div>
   )
+}
+
+function fmtTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
+  return String(n)
 }
 
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
@@ -331,6 +482,96 @@ function Block({ label, children }: { label: string; children: React.ReactNode }
         {label}
       </div>
       <div className="rounded-xl border border-line bg-surface/70 p-3">{children}</div>
+    </div>
+  )
+}
+
+const STATUS_WORD: Record<string, string> = {
+  A: 'added', M: 'modified', D: 'deleted', R: 'renamed', C: 'copied', T: 'type-changed'
+}
+
+/** Inspector "Knowledge" tab: what this node taught the derived index — the
+ *  commit annotation (what changed + why) and the files it touched. Re-fetches
+ *  when the node's ingest flag flips so the pending→captured transition is live. */
+function KnowledgePanel({ nodeId, ingested }: { nodeId: string; ingested: boolean }) {
+  const [data, setData] = useState<NodeKnowledge | null | undefined>(undefined)
+
+  // Re-fetch on node change AND when the ingest flag flips (pending → captured).
+  useEffect(() => {
+    let alive = true
+    void window.kennel.getNodeKnowledge(nodeId).then(
+      (v) => {
+        if (alive) setData(v)
+      },
+      () => {
+        if (alive) setData(null) // on failure, fall through to the empty state, don't hang
+      }
+    )
+    return () => {
+      alive = false
+    }
+  }, [nodeId, ingested])
+
+  if (data === undefined)
+    return (
+      <div className="flex h-full items-center justify-center text-xs text-ink-faint">
+        <Spinner size={14} />
+      </div>
+    )
+
+  const commit = data?.commit ?? null
+  if (!commit)
+    return (
+      <div className="h-full overflow-y-auto p-5 text-[13px] text-ink-faint">
+        <div className="flex items-start gap-2 rounded-xl border border-line bg-surface/70 p-3">
+          <Brain size={14} className="mt-0.5 shrink-0 text-ink-ghost" />
+          <span>
+            {ingested
+              ? 'This node was annotated, but its commit record is no longer on disk.'
+              : 'Not captured yet — Kennel annotates a node into the knowledge index just after it finishes.'}
+          </span>
+        </div>
+      </div>
+    )
+
+  return (
+    <div className="h-full space-y-4 overflow-y-auto p-5">
+      <Row label="Captured">
+        <span className="inline-flex items-center gap-1.5 text-mint">
+          <Brain size={13} /> in the knowledge index
+        </span>
+      </Row>
+      <Row label="Outcome">
+        <span className="capitalize text-ink">{commit.outcome ?? 'done'}</span>
+      </Row>
+      {commit.why && (
+        <Block label="Why this change">
+          <p className="selectable text-[12.5px] leading-relaxed text-ink-soft">{commit.why}</p>
+        </Block>
+      )}
+      {commit.findings?.length ? (
+        <Block label="Key findings">
+          <ul className="space-y-1">
+            {commit.findings.map((f, i) => (
+              <li key={i} className="selectable text-[12.5px] text-ink-soft">
+                • {f}
+              </li>
+            ))}
+          </ul>
+        </Block>
+      ) : null}
+      {commit.files.length > 0 && (
+        <Block label={`Files learned (${commit.files.length})`}>
+          <ul className="space-y-1">
+            {commit.files.slice(0, 40).map((f) => (
+              <li key={f.path} className="flex items-center gap-2 text-[12px]">
+                <span className="w-14 shrink-0 text-ink-faint">{STATUS_WORD[f.status] ?? f.status}</span>
+                <span className="selectable truncate font-mono text-ink-soft">{f.path}</span>
+              </li>
+            ))}
+          </ul>
+        </Block>
+      )}
     </div>
   )
 }

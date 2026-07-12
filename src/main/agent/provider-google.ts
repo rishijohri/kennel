@@ -2,7 +2,8 @@ import { GoogleGenAI } from '@google/genai'
 import {
   MAX_ITERATIONS,
   type AgentRunOptions,
-  type AgentRunResult
+  type AgentRunResult,
+  type RunUsage
 } from './provider-types'
 
 /** Convert our JSON-schema tool params to Gemini's (uppercase OpenAPI types). */
@@ -59,6 +60,7 @@ export async function runGoogleAgent(opts: AgentRunOptions): Promise<AgentRunRes
   ]
   let finalText = ''
   let completed = false
+  const usage: RunUsage = { inputTokens: 0, outputTokens: 0 }
 
   const maxIterations = opts.maxIterations ?? MAX_ITERATIONS
   for (let i = 0; i < maxIterations; i++) {
@@ -69,6 +71,13 @@ export async function runGoogleAgent(opts: AgentRunOptions): Promise<AgentRunRes
       contents,
       config
     })
+
+    if (response.usageMetadata) {
+      usage.inputTokens += response.usageMetadata.promptTokenCount ?? 0
+      usage.outputTokens +=
+        (response.usageMetadata.candidatesTokenCount ?? 0) +
+        (response.usageMetadata.thoughtsTokenCount ?? 0)
+    }
 
     const text = response.text
     if (text && text.trim()) {
@@ -119,5 +128,5 @@ export async function runGoogleAgent(opts: AgentRunOptions): Promise<AgentRunRes
       (finalText ? finalText + '\n\n' : '') +
       '[Reached the step limit before finishing — stopped here.]'
   }
-  return { finalText }
+  return { finalText, usage }
 }

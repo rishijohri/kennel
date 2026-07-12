@@ -10,6 +10,7 @@ import type {
   DownloadProgress,
   HfModelFile,
   KennelApi,
+  KnowledgeProgress,
   LocalModel,
   LocalServerConfig,
   LocalServerStatus,
@@ -30,6 +31,7 @@ const api: KennelApi = {
   deleteProvider: (id) => ipcRenderer.invoke('kennel:deleteProvider', id),
   testProvider: (id) => ipcRenderer.invoke('kennel:testProvider', id),
   switchProviderModel: (input) => ipcRenderer.invoke('kennel:switchProviderModel', input),
+  reassignModelRefs: (input) => ipcRenderer.invoke('kennel:reassignModelRefs', input),
 
   getCopilotStatus: () => ipcRenderer.invoke('kennel:getCopilotStatus'),
   installCopilot: () => ipcRenderer.invoke('kennel:installCopilot'),
@@ -120,12 +122,19 @@ const api: KennelApi = {
   getNodeFileDiff: (nodeId, relPath) =>
     ipcRenderer.invoke('kennel:getNodeFileDiff', nodeId, relPath),
 
+  getNodeKnowledge: (nodeId) => ipcRenderer.invoke('kennel:getNodeKnowledge', nodeId),
+  searchKnowledge: (query) => ipcRenderer.invoke('kennel:searchKnowledge', query),
+  rebuildKnowledge: () => ipcRenderer.invoke('kennel:rebuildKnowledge'),
+
   getLocalDefaults: () => ipcRenderer.invoke('kennel:getLocalDefaults'),
   getLocalStatus: () => ipcRenderer.invoke('kennel:getLocalStatus'),
   getLocalSettings: () => ipcRenderer.invoke('kennel:getLocalSettings'),
   saveLocalConfig: (config: LocalServerConfig | null) =>
     ipcRenderer.invoke('kennel:saveLocalConfig', config),
   saveLocalModels: (models: LocalModel[]) => ipcRenderer.invoke('kennel:saveLocalModels', models),
+  getLocalModelsDir: () => ipcRenderer.invoke('kennel:getLocalModelsDir'),
+  deleteLocalModel: (modelPath: string) =>
+    ipcRenderer.invoke('kennel:deleteLocalModel', modelPath),
   startLocalServer: (config: LocalServerConfig) =>
     ipcRenderer.invoke('kennel:startLocalServer', config),
   stopLocalServer: () => ipcRenderer.invoke('kennel:stopLocalServer'),
@@ -193,6 +202,11 @@ const api: KennelApi = {
     const listener = (_: unknown, e: CopilotSetupEvent) => cb(e)
     ipcRenderer.on('kennel:copilot-setup', listener)
     return () => ipcRenderer.removeListener('kennel:copilot-setup', listener)
+  },
+  onKnowledgeProgress: (cb: (p: KnowledgeProgress) => void) => {
+    const listener = (_: unknown, p: KnowledgeProgress) => cb(p)
+    ipcRenderer.on('kennel:knowledge-progress', listener)
+    return () => ipcRenderer.removeListener('kennel:knowledge-progress', listener)
   }
 }
 

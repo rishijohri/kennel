@@ -55,6 +55,12 @@ import { sendCopilotSetup } from './services/broadcast'
 import { getNodeActivity } from './services/activity-log'
 import { discardParkRuns, workspaceFile, workspaceTree } from './services/workflow-workspace'
 import { deleteCanvasNode } from './services/node-ops'
+import {
+  forgetKnowledge,
+  getNodeKnowledge,
+  initProjectKnowledge,
+  searchKnowledge
+} from './services/knowledge'
 import { dropMcpConnection, testMcpServer } from './services/mcp'
 import { getDefaults, getStatus, startServer, stopServer } from './services/local-llm'
 import {
@@ -64,7 +70,13 @@ import {
   removeBuild,
   setActive
 } from './services/llama-manager'
-import { downloadModel, listFiles, listModels } from './services/hf-models'
+import {
+  deleteLocalModelFile,
+  downloadModel,
+  listFiles,
+  listModels,
+  localModelsDir
+} from './services/hf-models'
 import type { HfModelFile } from '@shared/types'
 import { isWakeMode, setWakeMode } from './services/wake'
 import {
@@ -216,6 +228,24 @@ export function registerIpc(): void {
         input.toModel,
         input.scope
       )
+      const state = store.getState()
+      sendState(state)
+      return { state, switched }
+    }
+  )
+
+  ipcMain.handle(
+    'kennel:reassignModelRefs',
+    (
+      _e,
+      input: {
+        moves: {
+          from: { providerId: string; model: string }
+          to: { providerId: string; model: string }
+        }[]
+      }
+    ) => {
+      const switched = store.reassignModelRefs(input.moves)
       const state = store.getState()
       sendState(state)
       return { state, switched }
@@ -415,6 +445,7 @@ export function registerIpc(): void {
         const active = store.getNode(current.activeNodeId) ?? store.getNode(current.rootNodeId)
         if (active) await checkoutCommit(path, active.commit)
       }
+      initProjectKnowledge(current)
       const s = store.getState()
       sendState(s)
       return s
@@ -431,6 +462,7 @@ export function registerIpc(): void {
       store.setActiveProject(known.id)
       const active = store.getNode(known.activeNodeId) ?? store.getNode(known.rootNodeId)
       if (active) await checkoutCommit(path, active.commit)
+      initProjectKnowledge(known)
       const s = store.getState()
       sendState(s)
       return s
@@ -474,6 +506,7 @@ export function registerIpc(): void {
       createdAt: Date.now()
     }
     store.addProject(project, [rootNode])
+    initProjectKnowledge(project)
     const s = store.getState()
     sendState(s)
     return s
@@ -501,6 +534,7 @@ export function registerIpc(): void {
     // Unpin the project's node refs so its commits are no longer retained.
     if (removed) {
       for (const n of removed.nodes) await unpinNode(removed.project.path, n.id).catch(() => {})
+      forgetKnowledge(id) // drop its in-memory knowledge status + serialization chain
     }
     const s = store.getState()
     sendState(s)
@@ -707,6 +741,26 @@ export function registerIpc(): void {
     return { path: relPath, status, oldPath, before, after, binary }
   })
 
+  // ── Knowledge (derived, gitignored .kennel index) ───────────────────────
+  ipcMain.handle('kennel:getNodeKnowledge', async (_e, nodeId: string) => {
+    const project = store.getProject()
+    const node = store.getNode(nodeId)
+    if (!project || !node) return null
+    return getNodeKnowledge(project, nodeId, node.commit)
+  })
+
+  ipcMain.handle('kennel:searchKnowledge', async (_e, query: string) => {
+    const project = store.getProject()
+    if (!project) return { hits: [], truncated: false }
+    return searchKnowledge(project, query)
+  })
+
+  ipcMain.handle('kennel:rebuildKnowledge', () => {
+    const project = store.getProject()
+    if (project) initProjectKnowledge(project)
+    return store.getState()
+  })
+
   // ── Local model server (llama.cpp, downloaded at runtime) ───────────────
   ipcMain.handle('kennel:getLocalDefaults', () => getDefaults())
   ipcMain.handle('kennel:getLocalStatus', () => getStatus())
@@ -720,6 +774,25 @@ export function registerIpc(): void {
   ipcMain.handle('kennel:saveLocalModels', (_e, models: LocalModel[]) =>
     store.setLocalModels(models)
   )
+  ipcMain.handle('kennel:getLocalModelsDir', () => localModelsDir())
+  ipcMain.handle('kennel:deleteLocalModel', (_e, modelPath: string) => {
+    // Refuse to delete the model the local server is actively running — its file
+    // is held open and removing it would orphan the live config + break restart.
+    const status = getStatus()
+    if (status.running && status.config?.modelPath === modelPath) {
+      throw new Error('Stop the local server before deleting the model it is currently running.')
+    }
+    // Delete the file from disk only when Kennel owns it (downloaded into the
+    // managed dir); browsed-in external files are just dropped from the list.
+    const deleted = deleteLocalModelFile(modelPath)
+    const models = store.getLocalModels().filter((m) => m.path !== modelPath)
+    store.setLocalModels(models)
+    // If the removed model was the configured one, clear the path so the server
+    // won't later try to launch a file that's gone.
+    const cfg = store.getLocalConfig()
+    if (cfg?.modelPath === modelPath) store.setLocalConfig({ ...cfg, modelPath: '' })
+    return { models: store.getLocalModels(), deleted }
+  })
   ipcMain.handle('kennel:startLocalServer', async (_e, config: LocalServerConfig) => {
     // Remember the exact config that was launched, so it's restored next session.
     store.setLocalConfig(config)

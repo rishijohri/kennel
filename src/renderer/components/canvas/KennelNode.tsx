@@ -12,7 +12,8 @@ import {
   Workflow,
   ArrowRight,
   Clock,
-  Zap
+  Zap,
+  Brain
 } from 'lucide-react'
 import type { AgentPersona, CanvasNode } from '@shared/types'
 import { useKennel } from '../../store/useKennel'
@@ -70,6 +71,29 @@ const RESULT_STYLE: Record<string, string> = {
   neutral: 'bg-amber/12 text-amber-soft'
 }
 
+/** Per-node "semantic captured" indicator: shows whether this node's change has
+ *  been annotated into the Knowledge index yet (pending → captured). Only for
+ *  finished, non-root nodes — root has no change to learn from. */
+function SemanticBadge({ node, isRunning }: { node: CanvasNode; isRunning: boolean }) {
+  // root/park nodes never pass through finalizeNode, so there's no change to
+  // annotate — show nothing rather than a badge that can never resolve.
+  if (node.kind === 'root' || node.kind === 'park' || isRunning || node.status === 'running') return null
+  if (node.knowledgeIngested)
+    return (
+      <span title="Semantic change captured into the knowledge index" className="text-mint/80">
+        <Brain size={12} />
+      </span>
+    )
+  return (
+    <span
+      title="Semantic capture pending — annotating this change into the knowledge index"
+      className="text-ink-ghost animate-[pulse_2s_ease-in-out_infinite]"
+    >
+      <Brain size={12} />
+    </span>
+  )
+}
+
 function StatusPill({ node, isRunning }: { node: CanvasNode; isRunning: boolean }) {
   if (isRunning || node.status === 'running')
     return (
@@ -94,6 +118,21 @@ function StatusPill({ node, isRunning }: { node: CanvasNode; isRunning: boolean 
     return (
       <span className="inline-flex items-center gap-1 rounded-full bg-rose/15 px-2 py-0.5 text-[10px] font-medium text-rose">
         <AlertTriangle size={10} /> error
+      </span>
+    )
+  // A code-changing node whose acceptance checks did not pass — visually distinct
+  // from both "done" (green) and "error" (red), so unverified work never reads as done.
+  if (node.status === 'unverified')
+    return (
+      <span
+        title={
+          node.verification?.status === 'failed'
+            ? 'Acceptance checks failed — this node is not verified'
+            : 'No acceptance checks ran — this change is unverified'
+        }
+        className="inline-flex items-center gap-1 rounded-full bg-amber-400/15 px-2 py-0.5 text-[10px] font-medium text-amber-500"
+      >
+        <AlertTriangle size={10} /> unverified
       </span>
     )
   if (node.kind === 'park')
@@ -147,7 +186,10 @@ function KennelNodeImpl({ data }: NodeProps) {
         <div className="min-w-0 flex-1">
           <div className="flex items-center justify-between gap-2">
             <span className="truncate text-[13px] font-semibold text-ink">{node.title}</span>
-            <StatusPill node={node} isRunning={isRunning} />
+            <div className="flex shrink-0 items-center gap-1.5">
+              <SemanticBadge node={node} isRunning={isRunning} />
+              <StatusPill node={node} isRunning={isRunning} />
+            </div>
           </div>
           <p className="mt-0.5 flex items-center gap-1.5 text-[11px] capitalize text-ink-ghost">
             {node.kind === 'root' ? 'codebase' : node.kind}

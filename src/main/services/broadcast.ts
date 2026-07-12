@@ -4,6 +4,7 @@ import type {
   CopilotSetupEvent,
   DownloadProgress,
   KennelState,
+  KnowledgeProgress,
   LocalServerStatus,
   RunEvent,
   UpdateState,
@@ -52,4 +53,8 @@ export function sendUpdateEvent(s: UpdateState): void {
 
 export function sendCopilotSetup(e: CopilotSetupEvent): void {
   send('kennel:copilot-setup', e)
+}
+
+export function sendKnowledgeProgress(p: KnowledgeProgress): void {
+  send('kennel:knowledge-progress', p)
 }

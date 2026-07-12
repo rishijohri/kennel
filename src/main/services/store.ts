@@ -2,14 +2,17 @@ import { app, safeStorage } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 import type {
   AgentChat,
   AgentChatMessage,
   AgentPersona,
+  ArchivedNode,
   CanvasNode,
   CaretakerConfig,
   DeterministicProcess,
   KennelState,
+  KnowledgeStatus,
   LocalModel,
   LocalServerConfig,
   McpServerConfig,
@@ -38,6 +41,10 @@ interface ProjectRecord {
   caretakerChats: AgentChat[]
   /** Persistent Walker conversations for this project. */
   walkerChats: AgentChat[]
+  /** Deleted nodes, retained as tombstones so provenance is never shredded. */
+  archivedNodes: ArchivedNode[]
+  /** Status of this project's derived Knowledge index (see services/knowledge). */
+  knowledgeStatus?: KnowledgeStatus | null
 }
 
 /** Which agent's conversation list to operate on. */
@@ -76,7 +83,15 @@ interface LegacyPersistShape {
 /** Encrypted-at-rest API keys, keyed by provider id. Values are base64 ciphertext. */
 type KeyVault = Record<string, string>
 
-const dataDir = () => app.getPath('userData')
+const dataDir = () => {
+  // In production `app` is always present. Outside an Electron runtime (unit /
+  // integration tests, CLI scripts) `app` is undefined — genuinely different
+  // environment — so fall back to a temp dir (overridable via KENNEL_DATA_DIR)
+  // instead of crashing at import time. Never used by the real app.
+  if (process.env.KENNEL_DATA_DIR) return process.env.KENNEL_DATA_DIR
+  if (app && typeof app.getPath === 'function') return app.getPath('userData')
+  return join(tmpdir(), 'kennel-nonelectron')
+}
 const stateFile = () => join(dataDir(), 'kennel-state.json')
 const keysFile = () => join(dataDir(), 'kennel-keys.json')
 
@@ -345,7 +360,8 @@ class Store {
           deterministicProcesses: r.deterministicProcesses ?? seedProcs(),
           mcpServerIds: r.mcpServerIds ?? allMcpIds,
           caretakerChats: r.caretakerChats ?? [],
-          walkerChats: r.walkerChats ?? []
+          walkerChats: r.walkerChats ?? [],
+          archivedNodes: r.archivedNodes ?? []
         })
         if (Array.isArray(parsed.projects)) {
           projects = parsed.projects.map(adapt)
@@ -465,6 +481,7 @@ class Store {
       walkerChats: sortChats(active?.walkerChats),
       caretakerRunningChatId: this.runningChats.caretaker,
       walkerRunningChatId: this.runningChats.walker,
+      knowledgeStatus: active?.knowledgeStatus ?? null,
       // Most-recently-created first, for the home screen's recent list.
       recentProjects: this.state.projects.map((r) => r.project).sort((a, b) => b.createdAt - a.createdAt)
     }
@@ -531,6 +548,56 @@ class Store {
         (!memberIds || memberIds.has(p.id))
       ) {
         p.model = toModel
+        switched++
+      }
+    }
+    if (switched > 0) this.persistState()
+    return switched
+  }
+
+  /**
+   * Repair broken (provider+model) references in one atomic pass. Each holder —
+   * an in-project persona (bounded by the active project's membership, never the
+   * whole library) or the Walker / Care Taker singleton — is matched against its
+   * CURRENT selection and reassigned to the first matching move's target. Because
+   * each holder is visited once, moves never chain (a holder moved by one move is
+   * never re-matched by another, even when one move's target equals another's
+   * `from`). Returns the total count switched.
+   */
+  reassignModelRefs(
+    moves: {
+      from: { providerId: string; model: string }
+      to: { providerId: string; model: string }
+    }[]
+  ): number {
+    if (moves.length === 0) return 0
+    const rec = this.activeRecord()
+    const memberIds = new Set(rec?.personaIds ?? [])
+    const moveFor = (providerId: string, model: string) =>
+      moves.find((m) => m.from.providerId === providerId && m.from.model === model)
+    let switched = 0
+    for (const p of this.state.personas) {
+      if (!memberIds.has(p.id)) continue
+      const mv = moveFor(p.providerId, p.model)
+      if (mv) {
+        p.providerId = mv.to.providerId
+        p.model = mv.to.model
+        switched++
+      }
+    }
+    const w = this.state.walker
+    if (w) {
+      const mv = moveFor(w.providerId, w.model)
+      if (mv) {
+        this.state.walker = { ...w, providerId: mv.to.providerId, model: mv.to.model }
+        switched++
+      }
+    }
+    const c = this.state.caretaker
+    if (c) {
+      const mv = moveFor(c.providerId, c.model)
+      if (mv) {
+        this.state.caretaker = { providerId: mv.to.providerId, model: mv.to.model }
         switched++
       }
     }
@@ -1005,7 +1072,8 @@ class Store {
       deterministicProcesses: defaultProcesses(),
       mcpServerIds: [],
       caretakerChats: [],
-      walkerChats: []
+      walkerChats: [],
+      archivedNodes: []
     }
     if (idx >= 0) this.state.projects[idx] = record
     else this.state.projects.push(record)
@@ -1096,6 +1164,34 @@ class Store {
     }
   }
 
+  /** Persist the Knowledge index status for a project (by id, not necessarily the
+   *  active one — ingest may complete just after a project switch). */
+  patchKnowledgeStatus(projectId: string, status: KnowledgeStatus) {
+    const rec = this.state.projects.find((r) => r.project.id === projectId)
+    if (!rec) return
+    rec.knowledgeStatus = status
+    this.persistState()
+  }
+
+  /** Whether a project with this id still exists (used by background ingest to
+   *  bail if the project was removed between a node finishing and ingest running). */
+  hasProject(projectId: string): boolean {
+    return this.state.projects.some((r) => r.project.id === projectId)
+  }
+
+  /** Patch a node in a SPECIFIC project (by id), not the active record — a
+   *  background ingest may resolve after the user switched projects, so it must
+   *  not write the flipped badge onto whatever happens to be active now. */
+  patchNodeIn(projectId: string, id: string, patch: Partial<CanvasNode>) {
+    const rec = this.state.projects.find((r) => r.project.id === projectId)
+    if (!rec) return
+    const idx = rec.nodes.findIndex((n) => n.id === id)
+    if (idx >= 0) {
+      rec.nodes[idx] = { ...rec.nodes[idx], ...patch }
+      this.persistState()
+    }
+  }
+
   /** Apply many node positions at once (one persist) — for canvas auto-arrange. */
   patchPositions(updates: { id: string; position: { x: number; y: number } }[]) {
     const rec = this.activeRecord()
@@ -1117,6 +1213,18 @@ class Store {
     if (!rec) return
     rec.nodes = nodes
     this.persistState()
+  }
+
+  /** Record deleted nodes as tombstones (retained provenance). Stamps deletedAt. */
+  archiveNodes(nodes: CanvasNode[], deletedAt: number) {
+    const rec = this.activeRecord()
+    if (!rec || nodes.length === 0) return
+    rec.archivedNodes.push(...nodes.map((n) => ({ ...n, deletedAt })))
+    this.persistState()
+  }
+
+  getArchivedNodes(): ArchivedNode[] {
+    return this.activeRecord()?.archivedNodes ?? []
   }
 
   // ── Parks (workflow canvases) ──────────────────────────────────────────────

@@ -1,7 +1,8 @@
 import { clsx } from 'clsx'
-import { Server, Users, Cpu, Plug } from 'lucide-react'
+import { Server, Users, Cpu, Plug, SlidersHorizontal } from 'lucide-react'
 import { useKennel } from '../../store/useKennel'
 import { Modal, ModalHeader } from '../ui'
+import { GeneralPanel } from './GeneralPanel'
 import { ProvidersPanel } from './ProvidersPanel'
 import { PersonasPanel } from './PersonasPanel'
 import { LocalModelsPanel } from './LocalModelsPanel'
@@ -23,6 +24,10 @@ export function SettingsModal() {
       />
 
       <div className="flex gap-1 border-b border-line px-4 pt-2">
+        <TabButton active={tab === 'general'} onClick={() => openSettings('general')}>
+          <SlidersHorizontal size={15} />
+          General
+        </TabButton>
         <TabButton active={tab === 'providers'} onClick={() => openSettings('providers')}>
           <Server size={15} />
           Providers
@@ -42,6 +47,7 @@ export function SettingsModal() {
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto">
+        {tab === 'general' && <GeneralPanel />}
         {tab === 'providers' && <ProvidersPanel />}
         {tab === 'local' && <LocalModelsPanel />}
         {tab === 'mcp' && <McpPanel />}

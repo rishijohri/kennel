@@ -15,6 +15,7 @@ import {
   ChevronRight,
   Plus,
   X,
+  Trash2,
   Sparkles
 } from 'lucide-react'
 import type {
@@ -39,12 +40,17 @@ function baseName(p: string): string {
 
 export function LocalModelsPanel() {
   const pushToast = useKennel((s) => s.pushToast)
+  const runValidation = useKennel((s) => s.runValidation)
   const engines = useKennel((s) => s.llamaEngines)
   const [showEngine, setShowEngine] = useState(false)
   const [showRecommended, setShowRecommended] = useState(false)
   const [status, setStatus] = useState<LocalServerStatus | null>(null)
 
   const [models, setModels] = useState<LocalModel[]>([])
+  /** Managed models dir (userData/models) — files inside it are deletable from disk. */
+  const [managedDir, setManagedDir] = useState('')
+  /** Path awaiting delete-from-disk confirmation (inline on the chip). */
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
   const [modelPath, setModelPath] = useState('')
   const [ctxSize, setCtxSize] = useState(8192)
   const [port, setPort] = useState(8080)
@@ -136,14 +142,20 @@ export function LocalModelsPanel() {
       hydrated.current = true
     })()
 
+    void window.kennel.getLocalModelsDir().then(setManagedDir)
+
     const off = window.kennel.onLocalStatus((s) => setStatus(s))
     return off
   }, [])
 
-  // Persist the model list whenever it changes (after the initial hydration).
+  // Persist the model list whenever it changes (after the initial hydration) and
+  // re-run the model/provider sanity check (a removed local model can orphan a
+  // persona that referenced it).
   useEffect(() => {
-    if (hydrated.current) void window.kennel.saveLocalModels(models)
-  }, [models])
+    if (!hydrated.current) return
+    void window.kennel.saveLocalModels(models)
+    runValidation()
+  }, [models, runValidation])
 
   // Persist the server configuration as the user edits it, lightly debounced, so
   // the exact settings are restored next session without re-entering them.
@@ -222,6 +234,24 @@ export function LocalModelsPanel() {
     setModels((list) => list.filter((m) => m.path !== path))
     if (modelPath === path) setModelPath('')
   }
+  /** Does this model live in Kennel's managed dir (i.e. we downloaded it and may
+   *  delete the file to reclaim disk)? Browsed-in files live elsewhere. */
+  const isManaged = (path: string): boolean => {
+    if (!managedDir) return false
+    return path === managedDir || path.startsWith(managedDir + '/') || path.startsWith(managedDir + '\\')
+  }
+  /** Delete a downloaded model's file from disk and drop it from the list. */
+  const deleteModelFile = async (path: string) => {
+    setConfirmDelete(null)
+    try {
+      const res = await window.kennel.deleteLocalModel(path)
+      setModels(res.models)
+      if (modelPath === path) setModelPath('')
+      pushToast('success', res.deleted ? 'Deleted the model file.' : 'Removed the model.')
+    } catch (e: any) {
+      pushToast('error', e?.message ?? 'Could not delete the model file.')
+    }
+  }
   const pickBinary = async () => {
     const p = await window.kennel.pickBinaryFile()
     if (p) setOverride(p)
@@ -294,6 +324,30 @@ export function LocalModelsPanel() {
         <div className="flex flex-wrap items-center gap-1.5">
           {models.map((m) => {
             const selected = modelPath === m.path
+            if (confirmDelete === m.path) {
+              return (
+                <span
+                  key={m.path}
+                  className="inline-flex max-w-full items-center gap-2 rounded-lg border border-rose/40 bg-rose/10 py-1.5 pl-2.5 pr-1.5 text-xs text-rose-soft"
+                >
+                  <span className="truncate">Delete <span className="font-medium text-ink">{m.name}</span> from disk?</span>
+                  <button
+                    type="button"
+                    onClick={() => void deleteModelFile(m.path)}
+                    className="no-drag shrink-0 rounded bg-rose/20 px-1.5 py-0.5 font-medium text-rose-soft hover:bg-rose/30"
+                  >
+                    Delete
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(null)}
+                    className="no-drag shrink-0 rounded px-1 py-0.5 text-ink-faint hover:text-ink"
+                  >
+                    Cancel
+                  </button>
+                </span>
+              )
+            }
             return (
               <span
                 key={m.path}
@@ -313,11 +367,21 @@ export function LocalModelsPanel() {
                   <Box size={12} className="shrink-0" />
                   <span className="truncate">{m.name}</span>
                 </button>
+                {isManaged(m.path) && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(m.path)}
+                    title="Delete the downloaded file from disk"
+                    className="no-drag shrink-0 rounded p-0.5 text-ink-ghost transition-colors hover:text-rose"
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => removeModel(m.path)}
-                  title="Remove model"
-                  className="no-drag shrink-0 rounded p-0.5 text-ink-ghost transition-colors hover:text-rose"
+                  title="Remove from list (keeps the file)"
+                  className="no-drag shrink-0 rounded p-0.5 text-ink-ghost transition-colors hover:text-ink-soft"
                 >
                   <X size={12} />
                 </button>

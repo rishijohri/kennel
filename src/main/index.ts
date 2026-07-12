@@ -8,6 +8,8 @@ import { startScheduler, stopScheduler } from './services/scheduler'
 import { disconnectMcp } from './services/mcp'
 import { stopWakeMode } from './services/wake'
 import { initUpdater, stopUpdater } from './services/updater'
+import { store } from './services/store'
+import { initProjectKnowledge } from './services/knowledge'
 
 // The macOS application menu's bold first item is taken from app.name, which
 // otherwise defaults to package.json's lowercase "kennel". Set it before the app
@@ -64,6 +66,10 @@ app.whenReady().then(() => {
   startScheduler()
   // Check GitHub Releases for a newer version (packaged/signed builds only).
   initUpdater()
+  // Bring the derived Knowledge index up to date for a project restored from the
+  // last session (ensures the .git/info/exclude entry + a fresh area map).
+  const restored = store.getProject()
+  if (restored) initProjectKnowledge(restored)
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()

@@ -96,6 +96,25 @@ if [[ "${RELEASE_KEEP_DRAFT:-}" != "1" ]]; then
   git push --quiet origin "$TAG"
 fi
 
+# ── 2.5 Copilot runtime: ensure BOTH mac arches for the universal DMG ────────
+# @github/copilot's platform binaries are optionalDependencies, so a normal
+# `npm i` only fetches the host arch. The universal mac build unpacks
+# @github/copilot-darwin-{arm64,x64} (electron-builder.yml asarUnpack); if one is
+# missing, Copilot fails to start on Macs of that arch. Best-effort fetch both,
+# then HARD-assert — never ship a half that can't run Copilot.
+COPILOT_VER="$(node -p "require('@github/copilot/package.json').version" 2>/dev/null || true)"
+if [[ -n "$COPILOT_VER" ]]; then
+  for arch in arm64 x64; do
+    dir="node_modules/@github/copilot-darwin-$arch"
+    if [[ ! -d "$dir" ]]; then
+      say "Fetching @github/copilot-darwin-$arch@$COPILOT_VER (universal DMG needs both mac arches)"
+      npm i --no-save --no-audit --no-fund --force --cpu="$arch" --os=darwin \
+        "@github/copilot-darwin-$arch@$COPILOT_VER" >/dev/null 2>&1 || true
+    fi
+    [[ -d "$dir" ]] || die "Missing $dir — the universal DMG would break Copilot on $arch Macs. Install it (e.g. 'npm i --no-save --force --cpu=$arch --os=darwin @github/copilot-darwin-$arch@$COPILOT_VER') and re-run."
+  done
+fi
+
 # ── 3-4. Build, publish to draft, sign the dmg, upload signed dmg ────────────
 say "Building + publishing update artifacts to draft release $TAG"
 npm run release:dist

@@ -120,34 +120,46 @@ function which(cmd: string): Promise<string | null> {
 }
 
 /**
- * A GitHub token to authenticate the Copilot SDK with — passed as `gitHubToken`
- * so the runtime does NOT read the stored credential from the macOS Keychain
- * (which prompts, and blocks the run, in unsigned/dev builds). Prefers an
- * explicit env token, then a `gh`-authenticated token. Returns undefined to fall
- * back to useLoggedInUser (the Keychain path) when neither is available.
+ * An EXPLICIT Copilot-scoped token to authenticate the SDK with, or undefined.
+ *
+ * We deliberately do NOT fall back to `gh auth token` / GH_TOKEN / GITHUB_TOKEN.
+ * Those come from the gh CLI's OAuth app, which has no Copilot integration — the
+ * Copilot token exchange rejects them even for entitled users. Worse, passing ANY
+ * `gitHubToken` makes the SDK set useLoggedInUser=false (+ --no-auto-login), which
+ * SHADOWS the correct token stored by `copilot login`. So unless the user sets a
+ * real Copilot token via COPILOT_GITHUB_TOKEN, we return undefined and let the
+ * runtime auto-login with the stored `copilot login` credential (useLoggedInUser).
  */
-export async function resolveCopilotToken(): Promise<string | undefined> {
-  const env = process.env.COPILOT_GITHUB_TOKEN || process.env.GH_TOKEN || process.env.GITHUB_TOKEN
-  if (env && env.trim()) return env.trim()
-  const gh = await ghToken()
-  return gh || undefined
+export function resolveCopilotToken(): string | undefined {
+  const env = process.env.COPILOT_GITHUB_TOKEN
+  return env && env.trim() ? env.trim() : undefined
 }
 
-/** Best-effort `gh auth token` (empty string if gh is absent / not authed). */
-function ghToken(): Promise<string> {
-  return new Promise((resolve) => {
-    const child = spawn(isWin ? 'gh.exe' : 'gh', ['auth', 'token'], { env: process.env })
-    let out = ''
-    child.stdout.on('data', (d) => (out += d.toString()))
-    child.on('error', () => resolve(''))
-    child.on('close', (code) => resolve(code === 0 ? out.trim() : ''))
-  })
+/**
+ * Environment for the Copilot runtime the SDK spawns. Two load-bearing fixes:
+ *  • ELECTRON_RUN_AS_NODE=1 — the SDK runs the runtime via
+ *    `spawn(process.execPath, [index.js, …])`. In a PACKAGED Electron build
+ *    process.execPath is the Kennel binary, so without this it relaunches Kennel
+ *    instead of executing the runtime (the run stalls until the 90s watchdog).
+ *    With it set, Electron runs index.js as plain Node.
+ *  • Strip GH_TOKEN / GITHUB_TOKEN — an ambient gh token would otherwise be picked
+ *    up by the runtime's auto-login and shadow the real `copilot login` credential.
+ * NOTE: the SDK REPLACES process.env with whatever `env` we pass (it does not
+ * merge), so we spread process.env in full here.
+ */
+export function copilotRuntimeEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+  delete env.GH_TOKEN
+  delete env.GITHUB_TOKEN
+  return env
 }
 
 /** The signed-in GitHub login (and whether anyone is signed in at all). */
 function readSignedIn(): { signedIn: boolean; login: string | null } {
-  // An env token takes precedence over stored credentials (CLI's own rule).
-  if (process.env.COPILOT_GITHUB_TOKEN || process.env.GH_TOKEN || process.env.GITHUB_TOKEN) {
+  // Only an EXPLICIT Copilot token counts as signed-in via env. GH_TOKEN /
+  // GITHUB_TOKEN are NOT used for Copilot auth (see resolveCopilotToken), so they
+  // must not mask the real signed-in state in the UI.
+  if (process.env.COPILOT_GITHUB_TOKEN && process.env.COPILOT_GITHUB_TOKEN.trim()) {
     return { signedIn: true, login: null }
   }
   try {
