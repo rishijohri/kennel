@@ -119,20 +119,44 @@ fi
 
 # ── 2.5 Copilot runtime: ensure BOTH mac arches for the universal DMG ────────
 # @github/copilot's platform binaries are optionalDependencies, so a normal
-# `npm i` only fetches the host arch. The universal mac build unpacks
+# `npm i` only fetches the HOST arch. The universal mac build unpacks
 # @github/copilot-darwin-{arm64,x64} (electron-builder.yml asarUnpack); if one is
-# missing, Copilot fails to start on Macs of that arch. Best-effort fetch both,
-# then HARD-assert — never ship a half that can't run Copilot.
+# missing, Copilot can't start on Macs of that arch.
+#
+# We CANNOT add the foreign arch with `npm i --cpu=$arch`: that re-resolves the
+# optionalDependencies for a single platform and PRUNES the other arch (installing
+# arm64 removes the x64 dir and vice-versa), so a sequential loop ends with only
+# ONE arch present — the exact bug that shipped broken v0.1.2/v0.1.3 builds.
+# Instead fetch the missing arch with `npm pack`, which downloads the tarball
+# WITHOUT touching node_modules, and extract it into place. Then HARD-assert BOTH
+# dirs hold a `copilot` Mach-O binary of the correct architecture before building.
 COPILOT_VER="$(node -p "require('@github/copilot/package.json').version" 2>/dev/null || true)"
 if [[ -n "$COPILOT_VER" ]]; then
   for arch in arm64 x64; do
     dir="node_modules/@github/copilot-darwin-$arch"
     if [[ ! -d "$dir" ]]; then
       say "Fetching @github/copilot-darwin-$arch@$COPILOT_VER (universal DMG needs both mac arches)"
-      npm i --no-save --no-audit --no-fund --force --cpu="$arch" --os=darwin \
-        "@github/copilot-darwin-$arch@$COPILOT_VER" >/dev/null 2>&1 || true
+      pack_tmp="$(mktemp -d)"
+      tgz_name="$(npm pack --silent --pack-destination="$pack_tmp" "@github/copilot-darwin-$arch@$COPILOT_VER")" \
+        || die "npm pack failed for @github/copilot-darwin-$arch@$COPILOT_VER (network down or bad version?)."
+      tgz="$pack_tmp/$tgz_name"
+      [[ -f "$tgz" ]] || die "npm pack produced no tarball at $tgz."
+      mkdir -p "$dir"
+      tar -xzf "$tgz" -C "$dir" --strip-components=1   # npm tarballs are rooted at package/
+      rm -rf "$pack_tmp"
     fi
-    [[ -d "$dir" ]] || die "Missing $dir — the universal DMG would break Copilot on $arch Macs. Install it (e.g. 'npm i --no-save --force --cpu=$arch --os=darwin @github/copilot-darwin-$arch@$COPILOT_VER') and re-run."
+
+    # HARD-assert: the dir exists AND its `copilot` binary is a Mach-O of the
+    # right arch. Use `file -b` (no filename) so we match the binary's arch, not
+    # the "arm64"/"x64" in its PATH; `-w` anchors to the whole arch word. Never
+    # ship a universal DMG whose Copilot half is missing or wrong-arch — it would
+    # crash on that Mac.
+    case "$arch" in arm64) want="arm64" ;; x64) want="x86_64" ;; esac
+    bin="$dir/copilot"
+    [[ -d "$dir" ]] || die "Missing $dir — the universal DMG would break Copilot on $arch Macs."
+    [[ -f "$bin" ]] || die "Missing $bin — Copilot runtime binary absent for $arch."
+    file -b "$bin" | grep -qw "$want" \
+      || die "$bin is not a $want Mach-O binary ($(file -b "$bin")) — wrong-arch Copilot would crash on $arch Macs."
   done
 fi
 
