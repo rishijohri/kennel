@@ -7,7 +7,7 @@ import { sendLocalStatus, sendState } from './broadcast'
 import { activeBinary, platformLabel } from './llama-manager'
 
 /** Fixed id so the auto-registered provider updates in place across restarts. */
-const LOCAL_PROVIDER_ID = 'kennel-local-llm'
+export const LOCAL_PROVIDER_ID = 'kennel-local-llm'
 const DEFAULT_PORT = 8080
 const HEALTH_TIMEOUT_MS = 120_000
 
@@ -47,6 +47,15 @@ export function getStatus(): LocalServerStatus {
 
 function emit(): void {
   sendLocalStatus(getStatus())
+}
+
+/**
+ * The context window (in tokens) the local server is currently serving, or null
+ * if no local server is running. The value is exact — it's the `-c` we launched
+ * llama-server with — so the agent loops can budget against it precisely.
+ */
+export function currentContextSize(): number | null {
+  return proc && current ? current.ctxSize : null
 }
 
 async function waitForHealth(port: number): Promise<boolean> {

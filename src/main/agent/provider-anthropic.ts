@@ -2,7 +2,8 @@ import Anthropic from '@anthropic-ai/sdk'
 import {
   MAX_ITERATIONS,
   type AgentRunOptions,
-  type AgentRunResult
+  type AgentRunResult,
+  type RunUsage
 } from './provider-types'
 
 /**
@@ -24,6 +25,7 @@ export async function runAnthropicAgent(opts: AgentRunOptions): Promise<AgentRun
   ]
   let finalText = ''
   let completed = false
+  const usage: RunUsage = { inputTokens: 0, outputTokens: 0 }
 
   const maxIterations = opts.maxIterations ?? MAX_ITERATIONS
   for (let i = 0; i < maxIterations; i++) {
@@ -56,6 +58,14 @@ export async function runAnthropicAgent(opts: AgentRunOptions): Promise<AgentRun
 
     const response = await stream.finalMessage()
     if (turnText.trim()) finalText = turnText.trim()
+
+    if (response.usage) {
+      usage.inputTokens +=
+        (response.usage.input_tokens ?? 0) +
+        (response.usage.cache_creation_input_tokens ?? 0) +
+        (response.usage.cache_read_input_tokens ?? 0)
+      usage.outputTokens += response.usage.output_tokens ?? 0
+    }
 
     if (response.stop_reason !== 'tool_use') {
       completed = true
@@ -92,5 +102,5 @@ export async function runAnthropicAgent(opts: AgentRunOptions): Promise<AgentRun
       (finalText ? finalText + '\n\n' : '') +
       '[Reached the step limit before finishing — stopped here.]'
   }
-  return { finalText }
+  return { finalText, usage }
 }

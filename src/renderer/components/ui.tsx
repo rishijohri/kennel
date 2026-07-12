@@ -87,19 +87,25 @@ export function Toggle({
   onChange,
   label,
   hint,
-  accent
+  accent,
+  disabled
 }: {
   checked: boolean
   onChange: (v: boolean) => void
   label: string
   hint?: string
   accent?: string
+  disabled?: boolean
 }) {
   return (
     <button
       type="button"
+      disabled={disabled}
       onClick={() => onChange(!checked)}
-      className="no-drag flex w-full items-center justify-between gap-3 rounded-xl border border-line bg-surface px-3.5 py-2.5 text-left transition-colors hover:border-line-strong"
+      className={clsx(
+        'no-drag flex w-full items-center justify-between gap-3 rounded-xl border border-line bg-surface px-3.5 py-2.5 text-left transition-colors',
+        disabled ? 'cursor-not-allowed opacity-50' : 'hover:border-line-strong'
+      )}
     >
       <span className="min-w-0">
         <span className="block text-sm font-medium text-ink">{label}</span>

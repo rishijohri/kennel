@@ -1,8 +1,10 @@
 import type {
   ActivationCondition,
   CanvasNode,
+  NodeDigest,
   Park,
   RunEvent,
+  TaskSpec,
   WalkerAutonomy,
   WalkerMessage
 } from '@shared/types'
@@ -10,8 +12,19 @@ import { parkCapVisible } from '@shared/park-scope'
 import { subtreeIds, COLLAPSED_ID } from '@shared/tree'
 import { store } from '../services/store'
 import { sendState, sendWalkerEvent } from '../services/broadcast'
-import { diff } from '../services/git'
+import { blameLine, diff } from '../services/git'
+import { currentContextSize, LOCAL_PROVIDER_ID } from '../services/local-llm'
+import { fileOutline, repoGrep, repoTree } from '../services/repo-map'
+import { buildRepoMap, formatRepoMap } from '../services/repo-index'
+import {
+  knowledgeArea,
+  knowledgeFile,
+  knowledgeHistory,
+  knowledgeMap,
+  searchKnowledge
+} from '../services/knowledge'
 import { type ToolDef } from './tools'
+import { newStepAccumulator, recordStep } from './walker-steps'
 import { runWithProvider } from './provider-runner'
 import { isCaretakerBusy, runCaretakerTurn } from './caretaker'
 import {
@@ -111,6 +124,18 @@ function resolveProcess(target: unknown, scope: 'canvas' | 'park' = 'canvas', pa
 }
 
 /** A concise outcome report for a node: status, result-state, diff, output tail. */
+/** A node's structured digest as a one-line hand-off — the Walker's first
+ *  reference for what it touched and whether it got blocked (feed filesTouched
+ *  into the next spawn's focus_paths, blockedOn into a wider re-scope). */
+function formatDigest(d?: NodeDigest): string | undefined {
+  if (!d) return undefined
+  const bits = [`outcome=${d.outcome}`]
+  if (d.filesTouched?.length) bits.push(`filesTouched=[${d.filesTouched.join(', ')}]`)
+  if (d.blockedOn) bits.push(`blockedOn=${d.blockedOn}`)
+  if (d.keyFindings?.length) bits.push(`findings=[${d.keyFindings.join('; ')}]`)
+  return `digest → ${bits.join(' · ')}`
+}
+
 function describeNode(nodeId: string, withOutput: boolean): string {
   const n = store.getNode(nodeId)
   if (!n) return `Node ${nodeId} not found.`
@@ -119,6 +144,8 @@ function describeNode(nodeId: string, withOutput: boolean): string {
   if (n.diffStat)
     parts.push(`diff: ${n.diffStat.filesChanged} file(s) +${n.diffStat.insertions}/-${n.diffStat.deletions}`)
   if (n.summary) parts.push(`summary: ${n.summary}`)
+  const dg = formatDigest(n.digest)
+  if (dg) parts.push(dg)
   if (n.error) parts.push(`error: ${n.error}`)
   if (withOutput) {
     const peek = peekNodeOutput(nodeId, 4000)
@@ -150,6 +177,24 @@ function activeParentId(): string {
     }
   }
   return project.activeNodeId ?? project.rootNodeId ?? ''
+}
+
+/** Focus-as-boundary: when the user has collapsed/focused on a subtree, the Walker
+ *  may only GROW that branch — a spawn whose parent sits outside the focused
+ *  subtree is rejected. This turns the collapse gesture into an authoritative work
+ *  boundary (not just a view filter), so the user can pen the Walker into one area
+ *  of a large codebase. Returns null when there's no focus (or it's stale). */
+function focusBoundaryError(parentId: string): { ok: false; content: string } | null {
+  const project = store.getProject()
+  const focusId = project?.focusedNodeId
+  if (!focusId) return null
+  const all = store.getNodes()
+  if (!all.some((n) => n.id === focusId)) return null // stale focus — ignore
+  if (subtreeIds(all, focusId).has(parentId)) return null
+  return {
+    ok: false,
+    content: `The canvas is focused on a collapsed subtree (node ${focusId}); spawns must branch INSIDE it so work stays in the area you're focused on. Pick a parent within the focused subtree, or expand the focus first.`
+  }
 }
 
 function compact(input: unknown): string {
@@ -273,12 +318,31 @@ function describeOutcome(cap: Capture): { ok: boolean; content: string } {
   const node = cap.node
   const parts: string[] = []
   parts.push(`Node ${cap.nodeId}${node ? ` "${node.title}"` : ''} — ${node?.status ?? 'error'}`)
+  // Lead with the HARNESS verdict so the Walker never mistakes a self-reported
+  // "done" for a verified one.
+  const v = node?.verification
+  if (v) {
+    if (v.status === 'passed') {
+      parts.push(`✅ VERIFIED — acceptance checks passed: ${v.checks.map((c) => c.command).join(', ')}`)
+    } else if (v.status === 'failed') {
+      const failed = v.checks.filter((c) => !c.passed)
+      const detail = failed
+        .map((c) => `${c.command} → exit ${c.exitCode}${c.output ? `: ${c.output.slice(-400)}` : ''}`)
+        .join(' | ')
+      parts.push(`❌ UNVERIFIED — acceptance checks FAILED: ${detail}. This node is NOT done; fix it (or branch and retry), do not build on it as-is.`)
+    } else {
+      parts.push(`⚠️ UNVERIFIED (unchecked) — no acceptance checks ran. If this changed code, pass accept_command (e.g. a typecheck/test) and re-run to confirm it actually works.`)
+    }
+  }
+  if (node?.commandsRun?.length) parts.push(`commands the persona ran: ${node.commandsRun.join(' ; ')}`)
   if (node?.resultState) parts.push(`result-state: ${node.resultState} (${node.resultStateKind})`)
   if (node?.diffStat)
     parts.push(
       `diff: ${node.diffStat.filesChanged} file(s) +${node.diffStat.insertions}/-${node.diffStat.deletions}`
     )
   if (node?.summary) parts.push(`summary: ${node.summary}`)
+  const dg = formatDigest(node?.digest)
+  if (dg) parts.push(dg)
   if (node?.instructions)
     parts.push(
       `instructions set (every agentic descendant of this node will now follow them):\n${node.instructions}`
@@ -359,10 +423,48 @@ function formatActivity(events: RunEvent[]): string {
   return lines.filter((l) => l.trim()).join('\n')
 }
 
+/** Build a focused-task contract from the spawn args (undefined if none given). */
+function buildTaskSpec(input: Record<string, unknown>): TaskSpec | undefined {
+  const strArr = (x: unknown): string[] | undefined => {
+    if (!Array.isArray(x)) return undefined
+    const a = x.map((s) => String(s).trim()).filter(Boolean)
+    return a.length ? a : undefined
+  }
+  const str = (x: unknown): string | undefined => {
+    const s = typeof x === 'string' ? x.trim() : ''
+    return s || undefined
+  }
+  // accept_command(s): the machine-checkable commands the HARNESS runs to decide
+  // done vs unverified (default exit-zero). Accepts a string or an array.
+  const cmds =
+    typeof input.accept_command === 'string'
+      ? [input.accept_command]
+      : Array.isArray(input.accept_command)
+        ? input.accept_command.map((c) => String(c))
+        : Array.isArray(input.accept_commands)
+          ? input.accept_commands.map((c) => String(c))
+          : []
+  const acceptChecks = cmds
+    .map((c) => c.trim())
+    .filter(Boolean)
+    .map((command) => ({ command, expect: 'exit-zero' as const }))
+
+  const spec: TaskSpec = {
+    goal: str(input.goal),
+    accept: strArr(input.accept),
+    acceptChecks: acceptChecks.length ? acceptChecks : undefined,
+    workdir: str(input.workdir),
+    focusPaths: strArr(input.focus_paths),
+    outOfScope: strArr(input.out_of_scope),
+    priorContext: str(input.prior_context)?.slice(0, 600)
+  }
+  return Object.values(spec).some((v) => v !== undefined) ? spec : undefined
+}
+
 const spawnAgenticTool: ToolDef = {
   name: 'spawn_agentic_node',
   description:
-    'Spawn an AGENTIC child node: run a persona on a SHORT, focused task against a parent node\'s codebase state. Personas are meant for small, well-scoped units of work — keep the prompt tight and split big work across several nodes. BLOCKS until the persona finishes, then returns its activity, change summary and diff. The new node becomes the active state, so further branches from it continue from its result.',
+    'Spawn an AGENTIC child node: run a persona on a SHORT, focused task against a parent node\'s codebase state. Personas are meant for small, well-scoped units of work — keep the prompt to ONE concrete step and split big work across several nodes. On large codebases ALWAYS bound the work with goal + focus_paths (and workdir) so the persona — which may be a small model — gets a tiny, in-scope task; files outside focus_paths are then physically un-editable. BLOCKS until the persona finishes, then returns its activity, change summary and diff. The new node becomes the active state, so further branches from it continue from its result.',
   schema: {
     type: 'object',
     properties: {
@@ -371,7 +473,38 @@ const spawnAgenticTool: ToolDef = {
         description: 'Parent node id to branch from. Choose deliberately (see how_to choose a parent in the system prompt) — never guess. Defaults to the currently active node.'
       },
       persona: { type: 'string', description: 'Persona name or id to run (see list_personas). Must be an existing persona — ask_caretaker to create one if none fits.' },
-      prompt: { type: 'string', description: 'The short, specific task for the persona.' }
+      prompt: { type: 'string', description: 'THE single, concrete step for the persona (one action — not a list). Keep it tight.' },
+      goal: {
+        type: 'string',
+        description: 'Optional: the overall objective in 1–2 lines, as read-only context so the persona understands the big picture without trying to finish it all. Inherited by descendants.'
+      },
+      focus_paths: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Optional but STRONGLY recommended on large repos: repo-relative globs the persona may EDIT (e.g. "src/auth/**", "src/auth/login.ts"). Writes outside these are hard-blocked. Resolve these from what you know the step touches.'
+      },
+      out_of_scope: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Optional: repo-relative globs the persona must NOT touch (hard-blocked). Accumulates onto any inherited from ancestors.'
+      },
+      workdir: {
+        type: 'string',
+        description: 'Optional: repo-relative directory to focus the persona in (e.g. "packages/api"). Narrows its code SEARCH to that subtree (so a small model is not flooded with whole-repo matches) and makes it the default writable area; it can still read elsewhere. Use focus_paths to hard-bound edits. Default is the whole repo.'
+      },
+      accept: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Optional: acceptance criteria in prose — what "done" looks like for this step (shown to the persona).'
+      },
+      accept_command: {
+        type: 'string',
+        description: 'STRONGLY recommended for code changes: a shell command the HARNESS runs after the step to verify it (e.g. "npm run typecheck", "npm test", "pytest tests/auth"). The node is marked "done" ONLY if this exits 0; otherwise "unverified". The persona cannot fake or skip it. If omitted, the harness auto-runs the project\'s typecheck/build if it can detect one.'
+      },
+      prior_context: {
+        type: 'string',
+        description: 'Optional: a SHORT (<~400 char) distilled hand-off from earlier steps (e.g. a prior node\'s digest filesTouched / keyFindings) — NOT raw logs.'
+      }
     },
     required: ['persona', 'prompt']
   }
@@ -495,11 +628,144 @@ const createParkTool: ToolDef = {
   }
 }
 
+// ── Read-only codebase navigation (so the Walker can SCOPE spawns accurately) ──
+const listTreeTool: ToolDef = {
+  name: 'list_tree',
+  description:
+    'List the codebase structure (read-only) at a node\'s state: the immediate sub-directories (with file counts + total size, so you see where the weight is) and files of one directory. Start with no dir for the repo root, then drill into a sub-dir. Use this to map a large/imported codebase and pick a workdir/focus_paths for a spawn — you (the Walker) cannot edit or run anything; this is only to TARGET work.',
+  schema: {
+    type: 'object',
+    properties: {
+      dir: { type: 'string', description: 'Repo-relative directory to list (e.g. "src/main"). Omit for the repo root.' },
+      node: { type: 'string', description: 'Node id whose codebase state to read. Defaults to the active node.' }
+    }
+  }
+}
+const repoMapTool: ToolDef = {
+  name: 'repo_map',
+  description:
+    "A ranked overview of the codebase at a node's state (read-only): the most important files (ranked by how widely their symbols are referenced, aider-style) with their top declarations. Use this FIRST on a large or unfamiliar/imported repo to see what matters before drilling in with list_tree/find_in_repo. Pass focus_paths to lead the map with a specific area.",
+  schema: {
+    type: 'object',
+    properties: {
+      focus_paths: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Optional repo-relative paths to prioritize at the top of the map.'
+      },
+      node: { type: 'string', description: 'Node id whose codebase state to read. Defaults to the active node.' }
+    }
+  }
+}
+const whichNodeWroteTool: ToolDef = {
+  name: 'which_node_wrote',
+  description:
+    'Trace a line of code back to the node that wrote it: given a file and 1-based line number, returns the node id, its title, and the prompt that produced that change — so you can understand WHY a piece of code exists (works for archived/deleted nodes too).',
+  schema: {
+    type: 'object',
+    properties: {
+      file: { type: 'string', description: 'Repo-relative file path.' },
+      line: { type: 'integer', description: '1-based line number.' }
+    },
+    required: ['file', 'line']
+  }
+}
+const findInRepoTool: ToolDef = {
+  name: 'find_in_repo',
+  description:
+    'Search the codebase (read-only, like git grep) at a node\'s state for a string (or regex) and return "path:line: text" matches. Use this to LOCATE where a symbol/string lives so you can set a spawn\'s focus_paths precisely instead of guessing — never make a small persona grep a large tree itself.',
+  schema: {
+    type: 'object',
+    properties: {
+      query: { type: 'string', description: 'The text to search for (literal by default).' },
+      regex: { type: 'boolean', description: 'Treat query as an extended regex (default false = literal).' },
+      ignore_case: { type: 'boolean', description: 'Case-insensitive search (default false).' },
+      path: { type: 'string', description: 'Optional repo-relative dir/glob to restrict the search to.' },
+      node: { type: 'string', description: 'Node id whose codebase state to read. Defaults to the active node.' }
+    },
+    required: ['query']
+  }
+}
+const outlineFileTool: ToolDef = {
+  name: 'outline_file',
+  description:
+    'Outline ONE file (read-only) at a node\'s state: its top-level functions/classes/types with line numbers + its size — so you understand a file\'s shape WITHOUT reading it whole or spawning a persona. Use it to confirm a file is the right focus before scoping a spawn to it.',
+  schema: {
+    type: 'object',
+    properties: {
+      path: { type: 'string', description: 'Repo-relative file path (e.g. "src/main/agent/walker.ts").' },
+      node: { type: 'string', description: 'Node id whose codebase state to read. Defaults to the active node.' }
+    },
+    required: ['path']
+  }
+}
+
+// ── Knowledge (the derived .kennel index — annotations on top of live git) ────
+// These return what raw navigation can't: WHY commits happened and what Kennel
+// has already learned. Orient with these FIRST (cheap), then drop to list_tree /
+// find_in_repo for exact paths. Git is ground truth — if knowledge disagrees with
+// what you read live, trust the live read.
+const knowledgeMapTool: ToolDef = {
+  name: 'knowledge_map',
+  description:
+    "Get the project's Knowledge map: the codebase's AREAS (subsystems, with file counts + languages) plus how much has been learned (commits annotated, files learned). Call this FIRST on an unfamiliar or imported codebase to orient before scoping — it's a cheap summary, not the whole tree. Says `stale:true` when work has happened that the index hasn't caught up to.",
+  schema: { type: 'object', properties: {} }
+}
+const knowledgeAreaTool: ToolDef = {
+  name: 'knowledge_area',
+  description:
+    'Zoom into ONE area (subsystem) from knowledge_map: the files Kennel has touched there (with notes) and the recent commits that changed it. Use it to understand a subsystem and pick precise focus_paths before spawning.',
+  schema: {
+    type: 'object',
+    properties: { area: { type: 'string', description: 'Area key/path from knowledge_map (e.g. "src/main").' } },
+    required: ['area']
+  }
+}
+const knowledgeHistoryTool: ToolDef = {
+  name: 'knowledge_history',
+  description:
+    'The annotated change history for a file or area: which commits changed it and WHY (from each node\'s digest). This is the one thing raw git grep can\'t give you — use it to avoid re-discovering why code is the way it is before changing it.',
+  schema: {
+    type: 'object',
+    properties: { target: { type: 'string', description: 'Repo-relative file path or area key. Omit/"." for the whole project.' } }
+  }
+}
+const knowledgeFileTool: ToolDef = {
+  name: 'knowledge_file',
+  description:
+    "What Kennel has learned about ONE file: how many times it's been touched, by which node last, and accrued notes. Returns nothing if Kennel hasn't worked on it yet (use outline_file to read its live shape instead).",
+  schema: {
+    type: 'object',
+    properties: { path: { type: 'string', description: 'Repo-relative file path.' } },
+    required: ['path']
+  }
+}
+const knowledgeSearchTool: ToolDef = {
+  name: 'knowledge_search',
+  description:
+    'Keyword-search the accumulated knowledge (commit reasons, file notes, area purposes) for a term. Returns capped pointers (commit/file/area) with snippets — use it to recall prior work ("where did we touch auth retries?") instead of re-grepping the tree.',
+  schema: {
+    type: 'object',
+    properties: { query: { type: 'string', description: 'Words to look for in what Kennel has learned.' } },
+    required: ['query']
+  }
+}
+
 const WALKER_TOOLS = [
   getCanvasTool,
   readNodeTool,
   readNodeDiffTool,
   readNodeActivityTool,
+  knowledgeMapTool,
+  knowledgeAreaTool,
+  knowledgeHistoryTool,
+  knowledgeFileTool,
+  knowledgeSearchTool,
+  repoMapTool,
+  listTreeTool,
+  findInRepoTool,
+  outlineFileTool,
+  whichNodeWroteTool,
   spawnAgenticTool,
   spawnProcessTool,
   checkProgressTool,
@@ -820,7 +1086,8 @@ async function runSharedTool(
 function makeExecutor(
   autonomy: WalkerAutonomy,
   signal: AbortSignal,
-  state: { spawned: number; pendingDet: Set<string> }
+  state: { spawned: number; pendingDet: Set<string>; unverified: number },
+  chatId: string
 ) {
   const budget = NODE_BUDGET[autonomy]
 
@@ -876,6 +1143,14 @@ function makeExecutor(
           summary: `${hiddenCount} node(s) — this subtree's ancestors and unrelated branches — are collapsed and hidden. Call read_node_activity with node id "${COLLAPSED_ID}" to list them and their connections, then read any by id.`
         })
       }
+      // Focus → scope: the files the focused subtree has already touched are a
+      // ready starting scope (focus_paths) for new spawns in this area.
+      let focusArea: string[] | undefined
+      if (visible) {
+        const touched = new Set<string>()
+        for (const n of shown) for (const f of n.digest?.filesTouched ?? []) touched.add(f)
+        if (touched.size) focusArea = [...touched].slice(0, 40)
+      }
       return {
         ok: true,
         content: JSON.stringify(
@@ -883,6 +1158,12 @@ function makeExecutor(
             activeNodeId: active,
             rootNodeId: project.rootNodeId,
             focusedNodeId: visible ? focusId : null,
+            focusArea: focusArea
+              ? {
+                  note: 'Files the focused subtree has already touched — a good starting focus_paths for spawns in this area.',
+                  files: focusArea
+                }
+              : undefined,
             // The checked-out node is hidden inside the collapse — new spawns
             // default to the focused node so they stay visible (pass an explicit
             // `parent` to override).
@@ -958,6 +1239,176 @@ function makeExecutor(
       return { ok: true, content: clipped || '(no changes)' }
     }
 
+    // ── Read-only codebase navigation ────────────────────────────────────────
+    // Resolve the node whose committed codebase state to read (default: the node
+    // the next spawn would branch from), then read from the git object store.
+    const navNode = (): { commit: string; id: string } | { error: string } => {
+      const id = input.node ? String(input.node) : activeParentId()
+      const n = store.getNode(id)
+      if (!n) return { error: `No node with id "${id}".` }
+      return { commit: n.commit, id: n.id }
+    }
+
+    if (name === 'list_tree') {
+      const nav = navNode()
+      if ('error' in nav) return { ok: false, content: nav.error }
+      const t = await repoTree(project.path, nav.commit, String(input.dir ?? ''))
+      const kb = (n: number) => (n >= 1024 ? `${(n / 1024).toFixed(0)}KB` : `${n}B`)
+      const lines: string[] = [`${t.dir}/  (${t.totalUnder} files under here)`]
+      for (const d of t.dirs) lines.push(`  ${d.name}/    — ${d.files} file(s), ${kb(d.bytes)}`)
+      for (const f of t.files) lines.push(`  ${f.name}    ${kb(f.size)}`)
+      if (t.truncated) lines.push(`  …(file list truncated — drill into a sub-directory)`)
+      if (t.dirs.length === 0 && t.files.length === 0) lines.push('  (empty or no such directory)')
+      return { ok: true, content: lines.join('\n') }
+    }
+
+    if (name === 'repo_map') {
+      const nav = navNode()
+      if ('error' in nav) return { ok: false, content: nav.error }
+      const focus = Array.isArray(input.focus_paths)
+        ? input.focus_paths.map((p: unknown) => String(p)).filter(Boolean)
+        : undefined
+      const map = await buildRepoMap(project.path, nav.commit, { focusPaths: focus })
+      if (map.entries.length === 0) {
+        return { ok: true, content: 'No source files found to map at this node.' }
+      }
+      const header =
+        `Repo map — ${map.scanned} of ${map.totalFiles} files ranked by reference importance` +
+        (map.truncated ? ' (scan capped; some files omitted)' : '') +
+        ':\n'
+      return { ok: true, content: header + formatRepoMap(map) }
+    }
+
+    if (name === 'which_node_wrote') {
+      const file = String(input.file ?? '').trim()
+      const line = Number(input.line)
+      if (!file || !Number.isFinite(line) || line < 1) {
+        return { ok: false, content: 'A file path and a 1-based line number are required.' }
+      }
+      const res = await blameLine(project.path, file, Math.floor(line))
+      if (!res) {
+        return { ok: true, content: `Couldn't blame ${file}:${line} (the line may be uncommitted, or the file may not exist).` }
+      }
+      if (!res.nodeId) {
+        return { ok: true, content: `${file}:${line} was last changed by commit ${res.commit.slice(0, 8)}, which has no Kennel node (e.g. a pre-existing or hand-made commit).` }
+      }
+      const live = store.getNode(res.nodeId)
+      const archived = live ? undefined : store.getArchivedNodes().find((a) => a.id === res.nodeId)
+      const target = live ?? archived
+      if (!target) {
+        return { ok: true, content: `${file}:${line} was written by node ${res.nodeId} (no longer on the canvas or in the archive).` }
+      }
+      const lines = [`${file}:${line} was written by node "${target.title}" (${res.nodeId}${archived ? ', archived' : ''}).`]
+      if (target.prompt) lines.push(`Prompt: ${target.prompt.slice(0, 400)}`)
+      if (target.summary) lines.push(`Summary: ${target.summary}`)
+      return { ok: true, content: lines.join('\n') }
+    }
+
+    if (name === 'find_in_repo') {
+      const query = String(input.query ?? '').trim()
+      if (!query) return { ok: false, content: 'A non-empty query is required.' }
+      const nav = navNode()
+      if ('error' in nav) return { ok: false, content: nav.error }
+      const res = await repoGrep(project.path, nav.commit, query, {
+        regex: Boolean(input.regex),
+        ignoreCase: Boolean(input.ignore_case),
+        pathspec: input.path ? String(input.path) : undefined
+      })
+      if (res.matches.length === 0) return { ok: true, content: `No matches for "${query}".` }
+      const head = res.matches.join('\n')
+      return {
+        ok: true,
+        content: res.truncated ? `${head}\n…(more matches — narrow the query or path)` : head
+      }
+    }
+
+    if (name === 'outline_file') {
+      const path = String(input.path ?? '').trim()
+      if (!path) return { ok: false, content: 'A file path is required.' }
+      const nav = navNode()
+      if ('error' in nav) return { ok: false, content: nav.error }
+      const o = await fileOutline(project.path, nav.commit, path)
+      if (o.missing) return { ok: false, content: `Can't read "${path}" at this node (not found).` }
+      const kb = o.bytes >= 1024 ? `${(o.bytes / 1024).toFixed(0)}KB` : `${o.bytes}B`
+      if (o.symbols.length === 0) {
+        return {
+          ok: true,
+          content: `${path} — ${o.lines} lines, ${kb}${o.recognized ? ' (no top-level declarations found)' : ' (no outliner for .' + o.lang + ' — open it with a persona if needed)'}`
+        }
+      }
+      const body = o.symbols.map((s) => `  ${s.line}: ${s.kind ? s.kind + ' ' : ''}${s.name}`).join('\n')
+      return {
+        ok: true,
+        content: `${path} — ${o.lines} lines, ${kb}\n${body}${o.truncated ? '\n  …(truncated)' : ''}`
+      }
+    }
+
+    // ── Knowledge (derived index: annotations + accumulated notes) ───────────
+    if (name === 'knowledge_map') {
+      const m = await knowledgeMap(project)
+      if (!m) return { ok: true, content: 'Knowledge index not built yet (it maps the codebase on open and learns as nodes run).' }
+      const lines: string[] = [
+        `Knowledge — ${m.areas.length} areas · ${m.commitsAnnotated} commits annotated · ${m.filesLearned} files learned${m.stale ? ' · (catching up to recent changes)' : ''}`
+      ]
+      for (const a of m.areas.slice(0, 40)) {
+        const langs = Object.entries(a.languages).sort((x, y) => y[1] - x[1]).slice(0, 3).map(([e, c]) => `${e}·${c}`).join(' ')
+        lines.push(`  ${a.path}   — ${a.fileCount} files  ${langs}${a.purpose ? `  · ${a.purpose}` : ''}`)
+      }
+      if (m.areas.length > 40) lines.push('  …(more areas — ask knowledge_area for one)')
+      return { ok: true, content: lines.join('\n') }
+    }
+
+    if (name === 'knowledge_area') {
+      const area = String(input.area ?? '').trim()
+      if (!area) return { ok: false, content: 'An area key is required (see knowledge_map).' }
+      const d = await knowledgeArea(project, area)
+      if (!d) return { ok: true, content: `No area "${area}" in the index.` }
+      const lines: string[] = [`Area ${d.area?.path ?? area} — ${d.area?.fileCount ?? 0} files`]
+      if (d.files.length) {
+        lines.push('Files Kennel has touched here:')
+        for (const f of d.files.slice(0, 30)) lines.push(`  ${f.path}  (${f.touches}×${f.lastStatus ? ', ' + f.lastStatus : ''})${f.notes?.length ? ' — ' + f.notes.slice(-1)[0] : ''}`)
+        if (d.truncated) lines.push('  …(truncated)')
+      } else {
+        lines.push('(Kennel hasn\'t edited files here yet — use list_tree/find_in_repo to explore it live.)')
+      }
+      if (d.recentCommits.length) {
+        lines.push('Recent changes:')
+        for (const c of d.recentCommits.slice(0, 8)) lines.push(`  ${c.sha.slice(0, 8)} ${c.outcome ?? ''} — ${c.title ?? ''}${c.why ? ': ' + c.why.slice(0, 100) : ''}`)
+      }
+      return { ok: true, content: lines.join('\n') }
+    }
+
+    if (name === 'knowledge_history') {
+      const target = String(input.target ?? '').trim()
+      const commits = await knowledgeHistory(project, target)
+      if (!commits.length) return { ok: true, content: `No annotated history for "${target || 'project'}" yet.` }
+      const lines = commits.map(
+        (c) => `${c.sha.slice(0, 8)} ${c.outcome ?? ''} — ${c.title ?? ''}${c.why ? ': ' + c.why.slice(0, 140) : ''}`
+      )
+      return { ok: true, content: lines.join('\n') }
+    }
+
+    if (name === 'knowledge_file') {
+      const path = String(input.path ?? '').trim()
+      if (!path) return { ok: false, content: 'A file path is required.' }
+      const f = await knowledgeFile(project, path)
+      if (!f) return { ok: true, content: `Nothing learned about "${path}" yet — use outline_file to read its live shape.` }
+      const notes = f.notes?.length ? `\n  notes: ${f.notes.slice(-5).join(' | ')}` : ''
+      return {
+        ok: true,
+        content: `${f.path} — touched ${f.touches}×, last ${f.lastStatus ?? '?'} in commit ${f.lastCommit?.slice(0, 8) ?? '?'}${notes}`
+      }
+    }
+
+    if (name === 'knowledge_search') {
+      const query = String(input.query ?? '').trim()
+      if (!query) return { ok: false, content: 'A non-empty query is required.' }
+      const res = await searchKnowledge(project, query)
+      if (!res.hits.length) return { ok: true, content: `Nothing in the index matches "${query}".` }
+      const lines = res.hits.map((h) => `[${h.kind}] ${h.title}${h.snippet ? ' — ' + h.snippet : ''}`)
+      return { ok: true, content: lines.join('\n') + (res.truncated ? '\n…(more — narrow the query)' : '') }
+    }
+
     if (name === 'read_node_activity') {
       // Reading the collapsed stub's activity is the "drill-in": it reveals the
       // hidden nodes' list + connections (ancestry) so the Walker can then read
@@ -1025,6 +1476,9 @@ function makeExecutor(
       if (!prompt) return { ok: false, content: 'A non-empty prompt is required.' }
       const parentId = input.parent ? String(input.parent) : activeParentId()
       if (!store.getNode(parentId)) return { ok: false, content: `No parent node "${parentId}".` }
+      const fb = focusBoundaryError(parentId)
+      if (fb) return fb
+      const taskSpec = buildTaskSpec(input)
 
       try {
         const cap = await captureRun(
@@ -1033,11 +1487,15 @@ function makeExecutor(
               parentNodeId: parentId,
               personaId: persona.id,
               prompt,
-              position: spawnPosition(parentId)
+              position: spawnPosition(parentId),
+              taskSpec,
+              origin: 'walker',
+              originChatId: chatId
             }),
           signal
         )
         state.spawned += 1
+        if (cap.node?.status === 'unverified') state.unverified += 1
         if (cap.nodeId) sendWalkerEvent({ type: 'spawned', nodeId: cap.nodeId })
         return describeOutcome(cap)
       } catch (err: any) {
@@ -1053,6 +1511,8 @@ function makeExecutor(
         return { ok: false, content: `No process matching "${input.process}". Call list_processes (ask_caretaker to create one if none fits).` }
       const parentId = input.parent ? String(input.parent) : activeParentId()
       if (!store.getNode(parentId)) return { ok: false, content: `No parent node "${parentId}".` }
+      const fb = focusBoundaryError(parentId)
+      if (fb) return fb
       const inputs: Record<string, string> = {}
       if (input.inputs && typeof input.inputs === 'object') {
         for (const [k, v] of Object.entries(input.inputs)) inputs[k] = String(v ?? '')
@@ -1063,7 +1523,9 @@ function makeExecutor(
           parentNodeId: parentId,
           processId: proc.id,
           inputs,
-          position: spawnPosition(parentId)
+          position: spawnPosition(parentId),
+          origin: 'walker',
+          originChatId: chatId
         })
         state.spawned += 1
         state.pendingDet.add(nodeId) // so it's torn down if the Walker is cancelled
@@ -1144,6 +1606,8 @@ function makeExecutor(
     if (name === 'create_park') {
       const parentId = input.parent ? String(input.parent) : activeParentId()
       if (!store.getNode(parentId)) return { ok: false, content: `No parent node "${parentId}".` }
+      const fb = focusBoundaryError(parentId)
+      if (fb) return fb
       const kind = input.parkKind === 'schedule' ? 'schedule' : 'trigger'
       try {
         const id = createPark({
@@ -1666,8 +2130,15 @@ const WALKER_SYSTEM = (
   `- ASK (read-only): investigates and answers questions about the codebase. Use it to understand the project, diagnose a failure, or decide between approaches BEFORE committing a Worker to changes. Reach for Ask whenever you are unsure — do not guess, and do not make a Worker burn effort rediscovering context.\n` +
   `- WORKER: implements changes (edits files, runs commands). The Worker is for DOING, once direction is set and context is known. Don't default to spawning Workers for everything.\n` +
   `- A good shape is often: Instructor (set direction) → Ask (investigate the unknowns) → Worker (implement) → deterministic node (verify), branching wherever there's a real choice or a failure to recover from.\n\n` +
-  `PERSONAS ARE FOR SHORT TASKS\n` +
-  `- Personas are best at small, well-scoped units of work. Decompose the task into small steps and run one persona per step — do not hand a persona a huge, open-ended job. Keep each prompt tight and concrete. Lean on the Instructor's instructions to carry shared context so each prompt can stay short.\n\n` +
+  `PERSONAS ARE FOR SHORT, SCOPED TASKS\n` +
+  `- Personas are best at small, well-scoped units of work. Decompose the task into small steps and run one persona per step — do not hand a persona a huge, open-ended job. Keep each prompt tight and concrete. Lean on the Instructor's instructions to carry shared context so each prompt can stay short.\n` +
+  `- A persona may be a SMALL model, so SCOPE every spawn. On any non-trivial or large codebase, fill spawn_agentic_node's goal (the big picture, read-only) and focus_paths (the exact files/globs the step may edit) — and workdir to point at one package of a monorepo. Files outside focus_paths are physically un-editable by the file tools, which keeps a small model on-task. Children INHERIT the parent's goal/scope when you omit those args; out_of_scope denies ACCUMULATE down the tree (you can never un-forbid what an ancestor forbade), so keep each child's focus_paths within its parent's area.\n` +
+  `- Carry context forward with DIGESTS, not re-exploration: every finished node reports a digest (outcome, filesTouched, keyFindings, blockedOn). Read it (read_node) and feed the relevant filesTouched/keyFindings into the next spawn's prior_context and focus_paths so siblings don't re-discover the same code. If a node comes back outcome=blocked with blockedOn, re-spawn with focus_paths widened to include what it needed.\n\n` +
+  `NAVIGATE THE CODEBASE BEFORE YOU SCOPE (you have read-only eyes)\n` +
+  `- ORIENT FIRST with the Knowledge index (cheap), THEN target with live navigation. knowledge_map gives the codebase's areas + what Kennel has already learned; knowledge_area zooms into one subsystem; knowledge_history tells you WHY a file/area changed (from past digests) so you don't re-discover it; knowledge_search recalls prior work by keyword. The index is built when a project opens (an imported codebase is mapped into areas immediately) and grows every time a node finishes. It is an annotation layer ON TOP of git — git is ground truth, so if the index ever disagrees with a live read, trust the live read.\n` +
+  `- On a large or unfamiliar/imported codebase, do NOT guess file paths. After orienting via knowledge_*, get the lay of the land with repo_map (the most-referenced files + their key declarations, ranked), then target with the read-only navigation tools: list_tree (map directories — see where the weight is), find_in_repo (locate a symbol/string, like git grep), and outline_file (a file's functions/classes without reading it whole). Use them to find the EXACT files a step touches, then put those into the spawn's focus_paths (and a workdir for a monorepo package).\n` +
+  `- These tools are for TARGETING only — you still cannot edit or run anything; spawn a persona to do the actual work. Do not dump tree/grep output into a persona's prompt; pass only the resolved focus_paths + a short prior_context.\n` +
+  `- If the user has COLLAPSED/focused the canvas on a subtree, that is a hard boundary: you may only spawn INSIDE the focused subtree, and get_canvas gives you a focusArea (files that subtree has touched) — use it as your starting focus_paths so work stays in the area the user pinned you to.\n\n` +
   `NEVER GUESS — USE THE RIGHT, REUSABLE CAPABILITY\n` +
   `- Before doing work, call list_personas and list_processes. Decide whether the existing personas/processes can do each step.\n` +
   `- You have NO one-off command tool. EVERY deterministic step must run a REUSABLE process (spawn_process_node) — these are saved in the project's Processes tab and can be run again later.\n` +
@@ -1797,10 +2268,13 @@ export async function runWalker(payload: {
 
   // Main-canvas state (deterministic spawns to tear down on cancel) — unused in
   // Park mode, where nothing runs in the background.
-  const canvasState = { spawned: 0, pendingDet: new Set<string>() }
+  const canvasState = { spawned: 0, pendingDet: new Set<string>(), unverified: 0 }
+  // Accumulate this turn's tool calls so the decision process is persisted, not
+  // just the final answer.
+  const stepAcc = newStepAccumulator()
   const execute = park
     ? makeParkExecutor(autonomy, signal, park.id, { added: 0, runs: 0 })
-    : makeExecutor(autonomy, signal, canvasState)
+    : makeExecutor(autonomy, signal, canvasState, payload.chatId)
   const tools = park ? WALKER_PARK_TOOLS : WALKER_TOOLS
   const systemPrompt = park
     ? WALKER_PARK_SYSTEM(project.name, park, autonomy, budget, WORKFLOW_RUN_BUDGET[autonomy])
@@ -1817,10 +2291,15 @@ export async function runWalker(payload: {
       effort: 'high',
       // Orchestration needs many more round-trips than a single persona run.
       maxIterations: 40 + budget * 6,
+      // Budget the orchestration transcript against a local server's fixed window
+      // so a long Walker session compacts instead of overflowing.
+      contextBudget:
+        provider.id === LOCAL_PROVIDER_ID ? (currentContextSize() ?? undefined) : undefined,
       // The Walker orchestrates only — no direct codebase tools.
       tools,
       execute,
       emit: (ev) => {
+        recordStep(stepAcc, ev) // persist the decision process, not just the reply
         if (ev.type === 'thinking') sendWalkerEvent({ type: 'thinking', text: ev.text })
         else if (ev.type === 'assistant') sendWalkerEvent({ type: 'assistant', text: ev.text })
         else if (ev.type === 'status') sendWalkerEvent({ type: 'status', text: ev.text })
@@ -1840,19 +2319,31 @@ export async function runWalker(payload: {
     })
     // Clear the live stream first (done event), THEN surface the persisted reply
     // via state — avoids a one-frame double-render of the final message.
-    sendWalkerEvent({ type: 'done', text: result.finalText })
+    // Harness-written truth the model cannot suppress: if any node it spawned
+    // changed code but did not pass its acceptance checks, say so plainly.
+    const banner =
+      canvasState.unverified > 0
+        ? `\n\n⚠️ ${canvasState.unverified} node(s) this turn changed code but did NOT pass acceptance checks — they are UNVERIFIED, not done. Review the flagged nodes before relying on this work.`
+        : ''
+    sendWalkerEvent({ type: 'done', text: result.finalText + banner })
     store.appendChatMessage('walker', payload.chatId, {
       role: 'assistant',
-      content: result.finalText || 'Done.'
+      content: (result.finalText || 'Done.') + banner,
+      steps: stepAcc.steps.length ? stepAcc.steps : undefined
     })
   } catch (err: any) {
     const msg = err?.message ?? String(err)
     // Only a real cancellation (the AbortController is the authoritative source)
     // leaves the transcript as-is; any genuine failure is recorded so the user
-    // never sees a dangling, unanswered turn.
+    // never sees a dangling, unanswered turn — with the steps taken up to the
+    // failure, so the partial decision process is still traceable.
     sendWalkerEvent({ type: 'error', message: msg })
     if (!signal.aborted) {
-      store.appendChatMessage('walker', payload.chatId, { role: 'assistant', content: `⚠️ ${msg}` })
+      store.appendChatMessage('walker', payload.chatId, {
+        role: 'assistant',
+        content: `⚠️ ${msg}`,
+        steps: stepAcc.steps.length ? stepAcc.steps : undefined
+      })
     }
   } finally {
     // Tear down any deterministic node still running in the background so a

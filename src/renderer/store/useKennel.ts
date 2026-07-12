@@ -21,6 +21,12 @@ import type {
   WorkflowNode,
   WorkflowRunMode
 } from '@shared/types'
+import {
+  brokenSignature,
+  findBrokenSelections,
+  type BrokenSelection,
+  type ModelRef
+} from '@shared/validation'
 
 export type LogEntry =
   | { id: string; kind: 'status'; text: string }
@@ -138,6 +144,7 @@ const EMPTY_STATE: KennelState = {
   walkerChats: [],
   caretakerRunningChatId: null,
   walkerRunningChatId: null,
+  knowledgeStatus: null,
   recentProjects: []
 }
 export const EMPTY_LOG: LogEntry[] = []
@@ -147,7 +154,7 @@ interface KennelStore {
   ready: boolean
   selectedNodeId: string | null
   settingsOpen: boolean
-  settingsTab: 'providers' | 'personas' | 'local' | 'mcp'
+  settingsTab: 'general' | 'providers' | 'personas' | 'local' | 'mcp'
   /** When set, the launcher adds a workflow step to this park instead of running. */
   launcher: { parentId: string; prefill?: LauncherPrefill; parkId?: string } | null
   /** The park whose workflow canvas is currently open, or null for the main canvas. */
@@ -232,7 +239,7 @@ interface KennelStore {
   ) => void
   runWorkflow: (parkId: string, mode: WorkflowRunMode) => Promise<void>
   cancelWorkflow: (parkId: string) => Promise<void>
-  openSettings: (tab?: 'providers' | 'personas' | 'local' | 'mcp') => void
+  openSettings: (tab?: 'general' | 'providers' | 'personas' | 'local' | 'mcp') => void
   closeSettings: () => void
 
   saveProvider: (input: SaveProviderInput) => Promise<void>
@@ -243,7 +250,26 @@ interface KennelStore {
     toModel: string
     scope: 'project' | 'library'
   }) => Promise<number>
+  /** Repair broken (provider+model) references project-wide in one atomic pass. */
+  reassignModelRefs: (moves: { from: ModelRef; to: ModelRef }[]) => Promise<number>
   setShareParkCapabilities: (shared: boolean) => Promise<void>
+
+  // ── Model/provider reference sanity check ─────────────────────────────────
+  /** Broken (provider+model) selections found by the last validation pass. */
+  validationIssues: BrokenSelection[]
+  /** Whether the top-level fix-it dialog is showing. */
+  validationOpen: boolean
+  /** Signature of the issue set the user last dismissed (so we don't re-pop it). */
+  validationDismissedSig: string | null
+  /** The project the dismissed signature belongs to — a different project never
+   *  inherits another's dismissal even if their broken signatures collide. */
+  validationDismissedProjectId: string | null
+  /** Re-check every persona/Walker/Care Taker reference against existing
+   *  providers+models. Auto runs after any relevant change; `manual` (from the
+   *  General tab button) always surfaces a result, including an all-clear toast. */
+  runValidation: (opts?: { manual?: boolean }) => void
+  /** Close the dialog without fixing (remembers the dismissed issue set). */
+  dismissValidation: () => void
   savePersona: (p: AgentPersona) => Promise<void>
   addPersonaToProject: (id: string) => Promise<void>
   removePersonaFromProject: (id: string) => Promise<void>
@@ -358,6 +384,10 @@ export const useKennel = create<KennelStore>((set, get) => ({
   selectedNodeId: null,
   settingsOpen: false,
   settingsTab: 'providers',
+  validationIssues: [],
+  validationOpen: false,
+  validationDismissedSig: null,
+  validationDismissedProjectId: null,
   launcher: null,
   openParkId: null,
   logs: {},
@@ -489,6 +519,16 @@ export const useKennel = create<KennelStore>((set, get) => ({
         })
       )
       window.kennel.onUpdateEvent((s) => get().ingestUpdateState(s))
+      window.kennel.onKnowledgeProgress((p) =>
+        // Fold the lightweight status delta into state without a full state push.
+        // Ignore deltas for a project that isn't the one currently open (a late
+        // ingest can land just after a project switch).
+        set((st) =>
+          st.state && st.state.project && st.state.project.id === p.projectId
+            ? { state: { ...st.state, knowledgeStatus: p.status } }
+            : {}
+        )
+      )
       window.addEventListener('unhandledrejection', (ev) => {
         const msg = (ev.reason && (ev.reason.message ?? String(ev.reason))) || 'Unexpected error'
         get().pushToast('error', String(msg).replace(/^Error:\s*/, ''))
@@ -663,8 +703,74 @@ export const useKennel = create<KennelStore>((set, get) => ({
     set({ state })
     return switched
   },
+  reassignModelRefs: async (moves) => {
+    const { state, switched } = await window.kennel.reassignModelRefs({ moves })
+    set({ state })
+    // Re-validate against the fresh state; if everything now resolves the dialog
+    // closes itself, otherwise it shows whatever remains broken.
+    get().runValidation()
+    return switched
+  },
   setShareParkCapabilities: async (shared) =>
     set({ state: await window.kennel.setShareParkCapabilities(shared) }),
+
+  runValidation: (opts) => {
+    const st = get()
+    const s = st.state
+    if (!s) return
+    // s.personas is already scoped to the active project's membership, so the
+    // check (and any repair) stays project-wide, never the whole library.
+    const issues = findBrokenSelections({
+      providers: s.providers,
+      personas: s.personas,
+      walker: s.walker,
+      caretaker: s.caretaker
+    })
+    const sig = brokenSignature(issues)
+    const projectId = s.project?.id ?? null
+    if (opts?.manual) {
+      if (issues.length === 0) {
+        get().pushToast(
+          'success',
+          'All personas, the Walker and Care Taker point to providers and models that exist.'
+        )
+        set({
+          validationIssues: [],
+          validationOpen: false,
+          validationDismissedSig: null,
+          validationDismissedProjectId: null
+        })
+      } else {
+        set({
+          validationIssues: issues,
+          validationOpen: true,
+          validationDismissedSig: null,
+          validationDismissedProjectId: null
+        })
+      }
+      return
+    }
+    // Auto pass: surface only an issue set the user hasn't already dismissed for
+    // THIS project (a dismissal never carries across a project switch).
+    if (issues.length === 0) {
+      set({
+        validationIssues: [],
+        validationOpen: false,
+        validationDismissedSig: null,
+        validationDismissedProjectId: null
+      })
+    } else {
+      const dismissed =
+        sig === st.validationDismissedSig && projectId === st.validationDismissedProjectId
+      set(dismissed ? { validationIssues: issues } : { validationIssues: issues, validationOpen: true })
+    }
+  },
+  dismissValidation: () =>
+    set((st) => ({
+      validationOpen: false,
+      validationDismissedSig: brokenSignature(st.validationIssues),
+      validationDismissedProjectId: st.state?.project?.id ?? null
+    })),
   savePersona: async (p) => set({ state: await window.kennel.savePersona(p) }),
   addPersonaToProject: async (id) => set({ state: await window.kennel.addPersonaToProject(id) }),
   removePersonaFromProject: async (id) =>

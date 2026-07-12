@@ -11,7 +11,8 @@ import {
   Coffee,
   Download,
   RefreshCw,
-  AlertTriangle
+  AlertTriangle,
+  Brain
 } from 'lucide-react'
 import { useKennel } from '../store/useKennel'
 import { IconButton, Spinner } from './ui'
@@ -50,6 +51,7 @@ export function TitleBar() {
       )}
 
       <div className="no-drag ml-auto flex items-center gap-1">
+        <KnowledgePill />
         <UpdatePill />
         <WakeToggle />
         <IconButton onClick={() => openSettings('providers')} aria-label="Settings">
@@ -57,6 +59,78 @@ export function TitleBar() {
         </IconButton>
       </div>
     </header>
+  )
+}
+
+/**
+ * Knowledge pill — the always-visible status of the project's derived semantic
+ * index. It makes the background "semantic change tracking" legible: mapping a
+ * just-opened codebase, learning from a finished node, settled & up to date, or
+ * errored. Clicking refreshes the index (safe — it's a rebuildable cache).
+ */
+function KnowledgePill() {
+  const project = useKennel((s) => s.state?.project ?? null)
+  const status = useKennel((s) => s.state?.knowledgeStatus ?? null)
+
+  if (!project || !status || status.phase === 'absent') return null
+
+  const base =
+    'no-drag inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-all active:scale-95'
+  const refresh = () => void window.kennel.rebuildKnowledge()
+
+  if (status.phase === 'bootstrapping') {
+    return (
+      <button
+        onClick={refresh}
+        title={status.detail ?? 'Mapping the codebase into areas…'}
+        className={clsx(base, 'bg-iris/12 text-iris-soft ring-1 ring-iris/30')}
+      >
+        <Spinner size={12} />
+        Mapping codebase
+      </button>
+    )
+  }
+
+  if (status.phase === 'ingesting') {
+    return (
+      <button
+        onClick={refresh}
+        title={status.detail ?? 'Annotating the latest change into the knowledge index…'}
+        className={clsx(base, 'bg-iris/12 text-iris-soft ring-1 ring-iris/30')}
+      >
+        <Spinner size={12} />
+        {status.detail && status.detail.startsWith('Learning') ? status.detail : 'Learning'}
+      </button>
+    )
+  }
+
+  if (status.phase === 'error') {
+    return (
+      <button
+        onClick={refresh}
+        title={`Knowledge index error: ${status.lastError ?? 'unknown'} — click to retry`}
+        className={clsx(base, 'bg-rose/12 text-rose ring-1 ring-rose/30 hover:bg-rose/20')}
+      >
+        <AlertTriangle size={14} />
+        Knowledge
+      </button>
+    )
+  }
+
+  // ready
+  return (
+    <button
+      onClick={refresh}
+      title={
+        `Knowledge up to date — ${status.areas} areas, ${status.commitsAnnotated} ` +
+        `commit${status.commitsAnnotated === 1 ? '' : 's'} annotated, ${status.filesLearned} ` +
+        `file${status.filesLearned === 1 ? '' : 's'} learned. Click to refresh the map.`
+      }
+      className={clsx(base, 'text-ink-soft ring-1 ring-line hover:bg-surface-hover hover:text-ink')}
+    >
+      <Brain size={14} className="text-mint" />
+      {status.commitsAnnotated > 0 ? status.commitsAnnotated : ''}
+    </button>
   )
 }
 

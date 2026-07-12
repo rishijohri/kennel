@@ -150,10 +150,24 @@ export interface WalkerConfig {
 
 // ── Agent conversations (persistent chat history for Care Taker / Walker) ────
 
+/** One recorded step the Walker/Care Taker took within a turn — a tool call and
+ *  whether it succeeded. Persisted with the assistant message so the decision
+ *  process (not just the final answer) survives a restart. */
+export interface AgentStep {
+  tool: string
+  /** Compact rendering of the tool input (e.g. the spawn's goal/focus). */
+  input?: string
+  /** Whether the tool call succeeded. Undefined while still in flight. */
+  ok?: boolean
+}
+
 /** One message in an agent conversation. */
 export interface AgentChatMessage {
   role: 'user' | 'assistant'
   content: string
+  /** Assistant turns only: the tool calls this turn made, in order — the WHY
+   *  behind any nodes it spawned. Absent on plain/user messages. */
+  steps?: AgentStep[]
 }
 
 /**
@@ -261,7 +275,38 @@ export interface DeterministicProcess {
 
 export type NodeKind = 'root' | 'agentic' | 'deterministic' | 'park'
 /** 'skipped' only occurs in Park workflows when a node's activation condition is false. */
-export type NodeStatus = 'idle' | 'running' | 'done' | 'error' | 'skipped'
+export type NodeStatus = 'idle' | 'running' | 'done' | 'error' | 'skipped' | 'unverified'
+
+/** How an acceptance check judges a command's result. Mirrors the deterministic
+ *  process rule vocabulary. Default (undefined) = exit-zero. */
+export type AcceptExpect = 'exit-zero' | 'exit-nonzero' | 'output-contains' | 'output-matches'
+
+/** A machine-checkable acceptance criterion for an agentic step. The HARNESS runs
+ *  the command itself (never the model), so it cannot be faked or skipped. */
+export interface AcceptCheck {
+  command: string
+  expect?: AcceptExpect
+  /** Required for output-contains / output-matches. */
+  pattern?: string
+}
+
+/** The result of running one acceptance check. */
+export interface VerificationCheck extends AcceptCheck {
+  exitCode: number | null
+  passed: boolean
+  /** Bounded tail of the command's output, for the trace + the Walker. */
+  output?: string
+}
+
+export type VerificationStatus = 'passed' | 'failed' | 'unchecked'
+
+/** The harness's verdict on a node that changed code: did the acceptance checks
+ *  it ran actually pass? `unchecked` = code changed but no check was available. */
+export interface Verification {
+  status: VerificationStatus
+  checks: VerificationCheck[]
+  ranAt: number
+}
 
 /** A Park node either runs on demand (trigger) or on a cron schedule. */
 export type ParkKind = 'trigger' | 'schedule'
@@ -271,6 +316,65 @@ export interface DiffStat {
   insertions: number
   deletions: number
 }
+
+/**
+ * A focused-task contract the Walker attaches to a spawned agentic node so a
+ * (small) model gets a tight, scoped unit of work instead of an open-ended job.
+ * The node's `prompt` is the single step; this frames + bounds it. All fields are
+ * optional — an absent spec means "whole repo, no extra framing" (today's
+ * behavior), so small codebases are unaffected.
+ */
+export interface TaskSpec {
+  /** The overall user request, 1–2 lines — read-only framing so the model knows
+   *  the big picture without trying to finish it all in one node. Inherited by a
+   *  subtree (the nearest ancestor's goal wins) like Instructor instructions. */
+  goal?: string
+  /** Acceptance criteria for THIS step (what "done" looks like) — prose, shown to
+   *  the model. Distinct from `acceptChecks`, which the HARNESS actually runs. */
+  accept?: string[]
+  /** Machine-checkable acceptance commands the harness runs after the step to
+   *  decide `done` vs `unverified`. The model never runs these, so they can't be
+   *  faked. Absent ⇒ the harness auto-derives a default (typecheck/build) if it
+   *  can detect one, else the code-changing node is marked `unverified` (unchecked). */
+  acceptChecks?: AcceptCheck[]
+  /** Repo-relative directory the task is scoped to (default '.' = whole repo).
+   *  Narrows the model's search/list surface. Inherited narrow-only. */
+  workdir?: string
+  /** Globs (repo-relative) the task may EDIT. When set, writes outside them are
+   *  hard-rejected by the tools. Empty = all of `workdir` writable. Narrow-only. */
+  focusPaths?: string[]
+  /** Globs (repo-relative) the task must NOT touch (hard-rejected). Narrow-only. */
+  outOfScope?: string[]
+  /** A short (<~400 char) Walker-distilled hand-off from prior steps — NOT raw
+   *  logs — so context stays minimal-but-sufficient. */
+  priorContext?: string
+}
+
+/** A structured hand-off a node emits (via a trailing ===DIGEST=== JSON block) so
+ *  the Walker plans from a few fields, not the full activity log, and can scope
+ *  the next step from what this one actually touched. Falls back to the one-line
+ *  `summary` when absent/malformed. */
+export interface NodeDigest {
+  outcome: 'done' | 'blocked' | 'partial'
+  /** Repo-relative paths this node created/edited. */
+  filesTouched?: string[]
+  /** When blocked, what it needed (e.g. "path X outside scope") — drives a
+   *  wider-scope re-spawn by the Walker. */
+  blockedOn?: string
+  /** A few durable findings worth carrying forward (avoids re-discovery). */
+  keyFindings?: string[]
+}
+
+/** Token usage a run consumed, summed across every model call. Recorded per node
+ *  so the cost of a scoped SLM run is auditable (and comparable to an unscoped one). */
+export interface NodeUsage {
+  inputTokens: number
+  outputTokens: number
+}
+
+/** Who initiated a node — the user directly, or an orchestrator agent. Lets the
+ *  canvas answer "was this spawned by me or the Walker, and from which chat?". */
+export type NodeOrigin = 'user' | 'walker' | 'caretaker'
 
 export interface CanvasNode {
   id: string
@@ -303,10 +407,39 @@ export interface CanvasNode {
   resultStateKind?: ResultStateKind
   /** One-line human summary of what changed. */
   summary?: string
+  /** The focused-task contract this node ran under (Walker-set). Drives the
+   *  prompt frame, the hard file scope, and narrow-only inheritance to children. */
+  taskSpec?: TaskSpec
+  /** Structured hand-off parsed from the run's ===DIGEST=== block, if present. */
+  digest?: NodeDigest
+  /** Token usage this node's run consumed (agentic runs; when the provider reports it). */
+  usage?: NodeUsage
+  /** The harness's verification verdict for a code-changing agentic node. When a
+   *  node changed files, it is `done` ONLY if this is present with status
+   *  'passed'; otherwise the node is `unverified`. */
+  verification?: Verification
+  /** The shell commands the model actually ran during this node (attestation) —
+   *  so "I tested it" claims are auditable against what was really executed. */
+  commandsRun?: string[]
+  /** Who created this node. Undefined = user (the default, direct-canvas path). */
+  origin?: NodeOrigin
+  /** When origin is an agent, the conversation id that spawned it — so the node
+   *  links back to the decision transcript that produced it. */
+  originChatId?: string
   diffStat?: DiffStat
+  /** True once this node's commit has been ingested into the Knowledge index
+   *  (drives the per-node "semantic captured" badge). Set by the knowledge service. */
+  knowledgeIngested?: boolean
   createdAt: number
   position: { x: number; y: number }
   error?: string
+}
+
+/** A deleted node, retained so provenance is never silently shredded. Its git
+ *  commit stays pinned under refs/kennel/archived/<id> and its activity log is
+ *  kept on disk, so the run is fully recoverable/inspectable after deletion. */
+export interface ArchivedNode extends CanvasNode {
+  deletedAt: number
 }
 
 export interface Project {
@@ -332,6 +465,119 @@ export interface Project {
    */
   focusedNodeId?: string | null
   createdAt: number
+}
+
+// ── Knowledge: a derived, gitignored (.kennel) index over the codebase ───────
+// Knowledge is a REBUILDABLE cache, never a source of truth — git is ground
+// truth. It stores only what git can't give on its own: an area map, commit
+// annotations ("what commit X was about + why", from node digests), and
+// per-file notes that accrue as Kennel works. Raw structure/grep/symbols stay
+// live via the Phase-2 navigation tools, so this never re-indexes the whole tree.
+
+export type KnowledgeFileStatus = 'A' | 'M' | 'D' | 'R' | 'C' | 'T'
+
+/** Lifecycle of a project's Knowledge index — drives the title-bar pill. */
+export type KnowledgePhase = 'absent' | 'bootstrapping' | 'ingesting' | 'ready' | 'error'
+
+/** Lightweight per-project Knowledge status (persisted + broadcast). */
+export interface KnowledgeStatus {
+  phase: KnowledgePhase
+  /** During bootstrapping: dirs scanned / total, for the progress bar. */
+  scanned: number
+  total: number
+  /** Short label of what's happening now (e.g. "Mapping src/main", "Learning: Auth fix"). */
+  detail?: string
+  areas: number
+  commitsAnnotated: number
+  filesLearned: number
+  /** Most-recent commit the index has caught up to. */
+  lastIngestedCommit: string | null
+  lastError: string | null
+  updatedAt: number
+}
+
+/** One subsystem of the codebase in the area map (deterministic dir scan). */
+export interface KnowledgeArea {
+  key: string
+  path: string
+  fileCount: number
+  bytes: number
+  /** Top languages by file count, e.g. { ts: 120, tsx: 30 }. */
+  languages: Record<string, number>
+  /** A short purpose line — the Phase-2 LLM layer fills this; empty in Phase 1. */
+  purpose?: string
+}
+
+/** A commit annotation: what a commit changed and why (sourced from a node's digest). */
+export interface KnowledgeCommit {
+  sha: string
+  parent: string | null
+  nodeId?: string
+  title?: string
+  outcome?: 'done' | 'blocked' | 'partial' | 'error' | 'external'
+  /** Why it happened: the node summary, or the error/external note. */
+  why?: string
+  findings?: string[]
+  blockedOn?: string
+  files: { path: string; status: KnowledgeFileStatus; oldPath?: string }[]
+  at: number
+}
+
+/** Accumulated knowledge about a single file (grows from ingests; never whole-tree). */
+export interface KnowledgeFile {
+  path: string
+  lastCommit?: string
+  lastNodeId?: string
+  /** How many times Kennel work has touched it. */
+  touches: number
+  lastStatus?: KnowledgeFileStatus
+  /** Durable notes accrued from digests/findings (capped). */
+  notes?: string[]
+  updatedAt: number
+}
+
+/** Top-level Knowledge map for the Walker / overview (knowledge_map). */
+export interface KnowledgeMap {
+  phase: KnowledgePhase
+  rootCommit: string | null
+  areas: KnowledgeArea[]
+  commitsAnnotated: number
+  filesLearned: number
+  languages: Record<string, number>
+  /** True when commits exist that the index hasn't caught up to. */
+  stale: boolean
+}
+
+export interface KnowledgeAreaDetail {
+  area: KnowledgeArea | null
+  files: KnowledgeFile[]
+  recentCommits: KnowledgeCommit[]
+  truncated: boolean
+}
+
+export interface KnowledgeSearchHit {
+  kind: 'commit' | 'file' | 'area'
+  /** sha | path | area-key */
+  ref: string
+  title: string
+  snippet: string
+}
+
+export interface KnowledgeSearchResult {
+  hits: KnowledgeSearchHit[]
+  truncated: boolean
+}
+
+/** What the inspector's Knowledge tab shows for one node. */
+export interface NodeKnowledge {
+  commit: KnowledgeCommit | null
+  files: KnowledgeFile[]
+}
+
+/** A one-way progress push for the Knowledge index (bootstrap scan / ingest). */
+export interface KnowledgeProgress {
+  projectId: string
+  status: KnowledgeStatus
 }
 
 // ── Parks (nested, runnable workflow canvases) ──────────────────────────────
@@ -553,6 +799,8 @@ export interface KennelState {
   caretakerRunningChatId: string | null
   /** Conversation the Walker is actively running (null when idle). Transient. */
   walkerRunningChatId: string | null
+  /** Status of the open project's Knowledge index (null on the home screen). */
+  knowledgeStatus: KnowledgeStatus | null
   /** All known projects (each keeps its own canvas history), newest first. */
   recentProjects: Project[]
 }
@@ -671,6 +919,12 @@ export interface CreateAgenticRunInput {
   personaId: string
   prompt: string
   position: { x: number; y: number }
+  /** Optional focused-task contract (frame + hard file scope). Absent = whole
+   *  repo, no extra framing (unchanged behavior). */
+  taskSpec?: TaskSpec
+  /** Who spawned this node (Walker/Care Taker set this; user path omits it). */
+  origin?: NodeOrigin
+  originChatId?: string
 }
 
 export interface CreateDeterministicRunInput {
@@ -678,6 +932,8 @@ export interface CreateDeterministicRunInput {
   title: string
   command: string
   position: { x: number; y: number }
+  origin?: NodeOrigin
+  originChatId?: string
 }
 
 export interface RunProcessInput {
@@ -685,6 +941,8 @@ export interface RunProcessInput {
   processId: string
   inputs: Record<string, string>
   position: { x: number; y: number }
+  origin?: NodeOrigin
+  originChatId?: string
 }
 
 export interface SaveProviderInput {
@@ -924,6 +1182,17 @@ export interface KennelApi {
     toModel: string
     scope: 'project' | 'library'
   }): Promise<{ state: KennelState; switched: number }>
+  /** Repair broken (provider+model) references in one atomic pass: reassign every
+   *  in-project persona plus the Walker / Care Taker pointing at each move's `from`
+   *  to its `to`. Each holder is matched against its ORIGINAL selection and moved
+   *  at most once, so moves never chain. Project-scoped — never touches personas
+   *  outside the active project. Returns the total count switched. */
+  reassignModelRefs(input: {
+    moves: {
+      from: { providerId: string; model: string }
+      to: { providerId: string; model: string }
+    }[]
+  }): Promise<{ state: KennelState; switched: number }>
 
   // GitHub Copilot CLI — the keyless `copilot` provider's setup/readiness.
   /** Detect the `copilot` binary + signed-in state + offered models. */
@@ -1053,6 +1322,14 @@ export interface KennelApi {
    *  restart; [] if the node never ran or its log wasn't captured. */
   getNodeActivity(nodeId: string): Promise<RunEvent[]>
 
+  // Knowledge (derived, gitignored .kennel index)
+  /** The node's commit annotation + the files it taught the index (inspector tab). */
+  getNodeKnowledge(nodeId: string): Promise<NodeKnowledge | null>
+  /** Search accumulated knowledge (commit summaries / file notes / area purposes). */
+  searchKnowledge(query: string): Promise<KnowledgeSearchResult>
+  /** Rebuild the area map + status from git — the index is derived, so this is safe. */
+  rebuildKnowledge(): Promise<KennelState>
+
   // Local model server
   getLocalDefaults(): Promise<LocalDefaults>
   getLocalStatus(): Promise<LocalServerStatus>
@@ -1062,6 +1339,14 @@ export interface KennelApi {
   saveLocalConfig(config: LocalServerConfig | null): Promise<void>
   /** Persist the curated model list. */
   saveLocalModels(models: LocalModel[]): Promise<void>
+  /** Absolute path of Kennel's managed models directory (userData/models), so the
+   *  UI can tell downloaded files (deletable from disk) from browsed-in ones. */
+  getLocalModelsDir(): Promise<string>
+  /** Remove a model from the curated list and, when it lives in Kennel's managed
+   *  models dir, delete the .gguf file from disk to reclaim space. Browsed-in
+   *  external files are only dropped from the list (their file is never touched).
+   *  Returns the new list and whether a file was actually deleted. */
+  deleteLocalModel(modelPath: string): Promise<{ models: LocalModel[]; deleted: boolean }>
   startLocalServer(config: LocalServerConfig): Promise<LocalServerStatus>
   stopLocalServer(): Promise<LocalServerStatus>
   pickModelFile(): Promise<string | null>
@@ -1118,6 +1403,8 @@ export interface KennelApi {
   onUpdateEvent(cb: (s: UpdateState) => void): () => void
   /** Streamed progress of an in-app Copilot CLI install / login. */
   onCopilotSetup(cb: (e: CopilotSetupEvent) => void): () => void
+  /** Knowledge index progress (bootstrap area scan / per-node ingest). */
+  onKnowledgeProgress(cb: (p: KnowledgeProgress) => void): () => void
 }
 
 declare global {

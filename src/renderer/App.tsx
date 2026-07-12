@@ -8,6 +8,7 @@ import { ParkCanvas } from './components/park/ParkCanvas'
 import { NodeInspector } from './components/inspector/NodeInspector'
 import { RunLauncher } from './components/RunLauncher'
 import { SettingsModal } from './components/settings/SettingsModal'
+import { ModelValidationModal } from './components/settings/ModelValidationModal'
 import { LocalSetupModal } from './components/settings/LocalSetupModal'
 import { UpdateModal } from './components/UpdateModal'
 import { CaretakerPanel } from './components/CaretakerPanel'
@@ -22,10 +23,32 @@ export default function App() {
   const openParkId = useKennel((s) => s.openParkId)
   const openPark = useKennel((s) => (s.openParkId ? (s.state?.parks.find((p) => p.id === s.openParkId) ?? null) : null))
   const init = useKennel((s) => s.init)
+  const runValidation = useKennel((s) => s.runValidation)
+
+  // A lightweight fingerprint of every model/provider reference. Returning a
+  // primitive string keeps the Zustand selector stable (no array/object footgun),
+  // and it only changes when a provider, persona, Walker or Care Taker ref does —
+  // exactly when the sanity check should re-run.
+  const refFingerprint = useKennel((s) => {
+    const st = s.state
+    if (!st) return ''
+    const prov = st.providers
+      .map((p) => `${p.id}:${p.defaultModel ?? ''}:${(p.models ?? []).join(',')}`)
+      .join('|')
+    const pers = st.personas.map((p) => `${p.id}=${p.providerId}/${p.model}`).join('|')
+    const w = st.walker ? `${st.walker.providerId}/${st.walker.model}` : ''
+    const c = st.caretaker ? `${st.caretaker.providerId}/${st.caretaker.model}` : ''
+    return `${st.project?.id ?? ''}#${prov}#${pers}#W${w}#C${c}`
+  })
 
   useEffect(() => {
     void init()
   }, [init])
+
+  // Re-validate references whenever a provider/persona/Walker/Care Taker changes.
+  useEffect(() => {
+    runValidation()
+  }, [refFingerprint, runValidation])
 
   return (
     <div className="flex h-full flex-col">
@@ -59,6 +82,7 @@ export default function App() {
       <UpdateModal />
       <CaretakerPanel />
       <WalkerPanel />
+      <ModelValidationModal />
       <Toasts />
     </div>
   )

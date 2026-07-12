@@ -39,6 +39,14 @@ export interface AgentRunOptions {
   /** Override the default model↔tool round-trip cap (e.g. the Walker orchestrator). */
   maxIterations?: number
   /**
+   * The served model's usable context window in TOKENS. When set (local models),
+   * the loop keeps the transcript inside this budget by evicting old tool
+   * exchanges, and compacts-and-retries on a server overflow. Unset (cloud models
+   * with large windows) leaves the transcript unmanaged except for reactive
+   * overflow handling.
+   */
+  contextBudget?: number
+  /**
    * Working directory the agent operates in. The chat-completion providers ignore
    * this (their file ops go through `execute`/ToolContext), but external-CLI
    * providers like Copilot run their OWN agentic loop directly in this directory.
@@ -63,9 +71,17 @@ export interface AgentRunOptions {
   copilotDeny?: string[]
 }
 
+/** Token usage aggregated across every model call in one run. */
+export interface RunUsage {
+  inputTokens: number
+  outputTokens: number
+}
+
 export interface AgentRunResult {
   /** The final assistant text, used to summarize the node. */
   finalText: string
+  /** Token usage summed over the run, when the provider reports it. */
+  usage?: RunUsage
 }
 
 /** Safety cap on the number of model ↔ tool round-trips per run. */
